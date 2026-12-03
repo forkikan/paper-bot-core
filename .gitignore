@@ -1,0 +1,28 @@
+# 运行时产物：账本、行情缓存、日志、状态文件——都不该进版本库
+runtime/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# 本地配置：可能含凭据与本机路径，只提交 config.example.py
+config.local.py
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+build/
+dist/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.swp
