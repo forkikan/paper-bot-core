@@ -26,9 +26,13 @@ dry-run **不写**台账：dry 之后不会有真实的另一半来补，会留�
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
+import os
 from pathlib import Path
-from typing import Callable
+import tempfile
+from typing import Callable, Iterator
 
 import config
 
@@ -103,6 +107,19 @@ def load(path: Path | str | None = None) -> dict[str, dict]:
     return out
 
 
+@contextmanager
+def _file_lock(path: Path | str | None) -> Iterator[None]:
+    p = Path(path or ledger_path())
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.with_name(p.name + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def _write(records: dict[str, dict], path: Path | str | None) -> None:
     p = Path(path or ledger_path())
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -110,9 +127,17 @@ def _write(records: dict[str, dict], path: Path | str | None) -> None:
         json.dumps(records[d], ensure_ascii=False, sort_keys=True)
         for d in sorted(records)
     )
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(body + "\n", encoding="utf-8")
-    tmp.replace(p)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body + "\n")
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def write_state(trade_date: str, record: dict, *, path: Path | str | None = None) -> dict:
@@ -122,24 +147,26 @@ def write_state(trade_date: str, record: dict, *, path: Path | str | None = None
     rec = dict(record)
     rec["v"] = SCHEMA_VERSION
     rec["trade_date"] = trade_date
-    records = load(path)
-    prev = records.get(trade_date)
-    records[trade_date] = _merge(prev, rec) if prev else rec
-    _write(records, path)
-    return records[trade_date]
+    with _file_lock(path):
+        records = load(path)
+        prev = records.get(trade_date)
+        records[trade_date] = _merge(prev, rec) if prev else rec
+        _write(records, path)
+        return records[trade_date]
 
 
 def patch_state(trade_date: str, patch: dict, *, path: Path | str | None = None) -> bool:
     """往已有的一天里补半边。当天没有基准记录时返回 False、什么都不写。"""
     if not trade_date:
         return False
-    records = load(path)
-    base = records.get(trade_date)
-    if base is None:
-        return False
-    records[trade_date] = _merge(base, patch)
-    _write(records, path)
-    return True
+    with _file_lock(path):
+        records = load(path)
+        base = records.get(trade_date)
+        if base is None:
+            return False
+        records[trade_date] = _merge(base, patch)
+        _write(records, path)
+        return True
 
 
 def summarize(

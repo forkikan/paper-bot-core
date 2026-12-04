@@ -95,7 +95,8 @@ def rewrite_block(root: Path = ROOT) -> str:
     _, tail = rest.split(END, 1)
     lines = []
     for p in collect_files(root):
-        if Path(p).name in SKIP_NAMES:
+        parts = Path(p).parts
+        if len(parts) <= 1 or parts[0] not in REQUIRED_DIRS or Path(p).name in SKIP_NAMES:
             continue
         lines.append(f"- `{p}`")
     body = "\n" + "\n".join(lines) + "\n"

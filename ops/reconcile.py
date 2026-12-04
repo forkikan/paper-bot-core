@@ -151,9 +151,18 @@ def reconcile(db_path: Path | str, account_id: str = "main", as_of: str | None =
                 replay[code] = replay.get(code, 0) + shares
             elif side == "SELL":
                 cash += amount - fee - tax
-                replay[code] = replay.get(code, 0) - shares
-                if replay[code] <= 0:
+                new_qty = replay.get(code, 0) - shares
+                if new_qty < 0:
+                    rep.diffs.append(Diff(
+                        kind="trade_unbalanced",
+                        detail=f"trade#{t['id']} SELL {code} 超卖：卖出 {shares} 股但回放持仓仅 {replay.get(code, 0)} 股",
+                        book=0, replay=new_qty, delta=new_qty,
+                    ))
+                    replay[code] = new_qty
+                elif new_qty == 0:
                     replay.pop(code, None)
+                else:
+                    replay[code] = new_qty
             else:
                 rep.diffs.append(Diff(
                     kind="trade_unbalanced",
@@ -164,27 +173,52 @@ def reconcile(db_path: Path | str, account_id: str = "main", as_of: str | None =
         rep.cash_replay = cash
         rep.positions_replay = dict(sorted(replay.items()))
 
-        rows = conn.execute(
-            "SELECT code, shares FROM positions WHERE account_id=? AND shares>0", (account_id,)
-        ).fetchall()
-        book_pos = {str(r["code"]): int(r["shares"]) for r in rows}
-        rep.positions_book = dict(sorted(book_pos.items()))
+        has_later_trades = False
+        if as_of:
+            later = conn.execute(
+                "SELECT 1 FROM trades WHERE account_id=? AND trade_date>? LIMIT 1",
+                (account_id, as_of),
+            ).fetchone()
+            has_later_trades = later is not None
 
-        if abs(cash - rep.cash_book) > CASH_TOL:
-            rep.diffs.append(Diff(
-                kind="cash",
-                detail=f"现金：汇总 {rep.cash_book:.2f} vs 回放 {cash:.2f}",
-                book=rep.cash_book, replay=cash, delta=round(rep.cash_book - cash, 2),
-            ))
+        if has_later_trades:
+            # 存在 as_of 之后的成交：accounts/positions 已是最新态，不能拿来硬比历史截面。
+            # 若当日存在净值快照，则校验快照现金与回放现金一致。
+            if _has_table(conn, "daily_snapshots"):
+                snap = conn.execute(
+                    "SELECT cash FROM daily_snapshots WHERE account_id=? AND trade_date=?",
+                    (account_id, as_of),
+                ).fetchone()
+                if snap is not None:
+                    rep.cash_book = float(snap["cash"])
+                    if abs(cash - rep.cash_book) > CASH_TOL:
+                        rep.diffs.append(Diff(
+                            kind="snapshot",
+                            detail=f"as_of={as_of} 快照现金 {rep.cash_book:.2f} vs 回放 {cash:.2f}",
+                            book=rep.cash_book, replay=cash, delta=round(rep.cash_book - cash, 2),
+                        ))
+        else:
+            rows = conn.execute(
+                "SELECT code, shares FROM positions WHERE account_id=? AND shares>0", (account_id,)
+            ).fetchall()
+            book_pos = {str(r["code"]): int(r["shares"]) for r in rows}
+            rep.positions_book = dict(sorted(book_pos.items()))
 
-        for code in sorted(set(book_pos) | set(replay)):
-            b, r = book_pos.get(code, 0), replay.get(code, 0)
-            if abs(b - r) > SHARE_TOL:
+            if abs(cash - rep.cash_book) > CASH_TOL:
                 rep.diffs.append(Diff(
-                    kind="shares",
-                    detail=f"{code} 股数：汇总 {b} vs 回放 {r}",
-                    book=b, replay=r, delta=b - r,
+                    kind="cash",
+                    detail=f"现金：汇总 {rep.cash_book:.2f} vs 回放 {cash:.2f}",
+                    book=rep.cash_book, replay=cash, delta=round(rep.cash_book - cash, 2),
                 ))
+
+            for code in sorted(set(book_pos) | set(replay)):
+                b, r = book_pos.get(code, 0), replay.get(code, 0)
+                if abs(b - r) > SHARE_TOL:
+                    rep.diffs.append(Diff(
+                        kind="shares",
+                        detail=f"{code} 股数：汇总 {b} vs 回放 {r}",
+                        book=b, replay=r, delta=b - r,
+                    ))
     finally:
         conn.close()
 

@@ -149,6 +149,10 @@ class Ledger:
                     source TEXT NOT NULL DEFAULT 'rule',
                     raw_output TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS ledger_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
             for acc_id, acc_name in self._accounts:
@@ -288,6 +292,11 @@ class Ledger:
 
             if match.side == "BUY":
                 new_cash = round(cash - match.amount - match.fee, 2)
+                if new_cash < 0:
+                    raise ValueError(
+                        f"BUY 现金不足拒绝：{match.code} 需要 {match.amount + match.fee:.2f} > 可用现金 {cash:.2f}"
+                        f"（调用方与账本已分叉，本笔不入账，请对账）"
+                    )
                 add_sellable = match.shares if match.t_plus_0 else 0
                 if pos:
                     old_shares = int(pos["shares"])
@@ -417,10 +426,19 @@ class Ledger:
             )
 
     def rollover_t1(self, trade_date: str) -> None:
-        """At EOD/SOD rollover, all shares become sellable."""
+        """At EOD/SOD rollover, all shares become sellable (idempotent per trade_date)."""
         now = _now_iso()
         with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM ledger_meta WHERE key='last_rollover_date'"
+            ).fetchone()
+            if row and trade_date <= str(row["value"]):
+                return
             conn.execute("UPDATE positions SET sellable_shares=shares, updated_at=?", (now,))
+            conn.execute(
+                "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('last_rollover_date', ?)",
+                (trade_date,),
+            )
 
     # ------------------------------------------------------------ 统计
 

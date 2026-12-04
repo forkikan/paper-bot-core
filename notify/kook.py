@@ -258,8 +258,16 @@ def upload_asset(file_path, token: str | None = None) -> dict:
     return {"ok": False, "error": f"code={res.get('code')} {res.get('message', '')}"}
 
 
-def send_image(image_path, token: str | None = None, channel_id: str | None = None) -> dict:
-    """先 upload_asset，再以图片消息（type=2）发出。"""
+def send_image(
+    image_path,
+    dry_run: bool | None = None,
+    token: str | None = None,
+    channel_id: str | None = None,
+) -> dict:
+    """先 upload_asset，再以图片消息（type=2）发出。默认尊重 config.PAPER_DRY_RUN。"""
+    is_dry = config.PAPER_DRY_RUN if dry_run is None else dry_run
+    if is_dry:
+        return {"ok": True, "dry_run": True, "preview": str(image_path)}
     tok = token if token is not None else config.KOOK_BOT_TOKEN
     cid = channel_id if channel_id is not None else config.KOOK_CHANNEL_ID
     up = upload_asset(image_path, token=tok)

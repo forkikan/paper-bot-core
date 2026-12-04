@@ -177,20 +177,30 @@ def run_backtest(
         # 1. T+1 解锁
         ledger.rollover_t1(day)
 
-        # 2. 开盘执行昨日意图
+        # 2. 开盘执行昨日意图（先卖后买，避免同日调仓误触仓位/现金底线）
+        open_quotes: dict[str, Quote] = {}
+        for c in universe:
+            ci = index[c].get(day)
+            if ci:
+                cbars = bars_by_code[c]
+                open_quotes[c] = bar_to_quote(
+                    c, names.get(c, ""), cbars[ci], cbars[ci - 1].close,
+                    price=cbars[ci].open, slippage_bps=slippage_bps,
+                )
+
         carried: list[OrderIntent] = []
-        for intent in pending:
-            i = index[intent.code].get(day)
-            if not i:                      # 当日无 bar（停牌）或没有昨收可参照：顺延
+        ordered_pending = sorted(pending, key=lambda x: 0 if str(x.side).upper() == "SELL" else 1)
+        for intent in ordered_pending:
+            quote = open_quotes.get(intent.code)
+            if quote is None:              # 当日无 bar（停牌）或没有昨收可参照：顺延
                 carried.append(intent)
                 continue
-            bars = bars_by_code[intent.code]
-            bar, prev = bars[i], bars[i - 1]
-            quote = bar_to_quote(intent.code, names.get(intent.code, ""), bar, prev.close,
-                                 price=bar.open, slippage_bps=slippage_bps)
             order = OrderRequest(intent.code, str(intent.side).upper(), int(intent.shares),
                                  strategy_tag=strategy.name, rule_reason=intent.reason)
-            res = match_order(order, quote, ledger.load_account_state(account_id), f"{day} 09:30:00")
+            res = match_order(
+                order, quote, ledger.load_account_state(account_id),
+                f"{day} 09:30:00", quotes_map=open_quotes,
+            )
             if res.ok:
                 pnl = ledger.apply_trade(account_id, res, order, day)
                 delta = res.shares if res.side == "BUY" else -res.shares
@@ -214,7 +224,7 @@ def run_backtest(
             if i:
                 bars = bars_by_code[c]
                 close_quotes[c] = bar_to_quote(c, names.get(c, ""), bars[i], bars[i - 1].close)
-        nav_snap = ledger.record_daily_snapshot(day, account_id, close_quotes)
+        ledger.record_daily_snapshot(day, account_id, close_quotes)
 
         # 4. 收盘后让策略出明日的意图
         state = ledger.load_account_state(account_id)

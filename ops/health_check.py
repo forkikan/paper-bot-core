@@ -60,7 +60,8 @@ def _human_size(n: float) -> str:
 
 def check_disk(paths: list[Path] | None = None, warn_pct: float = 90.0) -> dict:
     """检查数据目录所在盘的使用率。写满之前就要知道，而不是等写入报错。"""
-    targets = paths or [Path(config.DATA_DIR)]
+    configured = getattr(config, "DISK_PATHS", None) or [config.DATA_DIR]
+    targets = paths or [Path(p) for p in configured]
     lines: list[str] = []
     level = "ok"
     for p in targets:
@@ -133,17 +134,30 @@ def check_reconcile(db_path: Path | str | None = None, account: str | None = Non
     try:
         from ops.reconcile import reconcile
 
-        rep = reconcile(path, account or "main")
+        if account is not None:
+            accounts = [account]
+        else:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                accounts = [r[0] for r in conn.execute("SELECT account_id FROM accounts ORDER BY account_id")]
+            finally:
+                conn.close()
+            accounts = accounts or ["main"]
+
+        reports = [reconcile(path, acc) for acc in accounts]
     except Exception as exc:  # noqa: BLE001
         return _item("reconcile", "双账对账", "warn", [f"无法对账：{type(exc).__name__}: {exc}"])
-    if rep.ok:
-        return _item("reconcile", "双账对账", "ok", [f"流水 {rep.trades} 笔，现金与持仓一致"])
-    return _item(
-        "reconcile",
-        "双账对账",
-        "fail",
-        [f"{len(rep.diffs)} 处差异（详见 python3 -m ops.reconcile --db {path}）"],
-    )
+
+    failed = [r for r in reports if not r.ok]
+    if not failed:
+        total_trades = sum(r.trades for r in reports)
+        suffix = f"（{len(reports)} 个账户）" if len(reports) > 1 else ""
+        return _item("reconcile", "双账对账", "ok", [f"流水 {total_trades} 笔，现金与持仓一致{suffix}"])
+    lines = [
+        f"账户 {r.account_id}：{len(r.diffs)} 处差异（详见 python3 -m ops.reconcile --db {path} --account {r.account_id}）"
+        for r in failed
+    ]
+    return _item("reconcile", "双账对账", "fail", lines)
 
 
 # ---------------------------------------------------------------- ④ 交易日历

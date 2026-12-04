@@ -239,7 +239,7 @@ def sync_symbol(
         return SymbolResult(job.code, False, error="合并后为空", market=job.market)
 
     added = len(merged) - len(existing)
-    if added > 0 or not path.is_file():
+    if full or added > 0 or not path.is_file():
         try:
             store.write_day_file(path, merged, dp=job.decimal_point)
         except (struct.error, ValueError, OverflowError) as exc:
@@ -260,10 +260,12 @@ def sync_symbol(
 
 
 class _Worker:
-    """线程私有连接，失败后自动重连。"""
+    """线程私有连接，失败后自动重连，退出时统一回收 socket。"""
 
     def __init__(self) -> None:
         self._local = threading.local()
+        self._lock = threading.Lock()
+        self._clients: list[TdxClient] = []
 
     def client(self) -> TdxClient:
         client = getattr(self._local, "client", None)
@@ -271,7 +273,22 @@ class _Worker:
             client = TdxClient(timeout=config.TDX_TIMEOUT, candidates=config.TDX_SERVERS)
             client.connect()
             self._local.client = client
+            with self._lock:
+                self._clients.append(client)
         return client
+
+    def reset_current(self) -> None:
+        client = getattr(self._local, "client", None)
+        if client is not None:
+            client.close()
+            self._local.client = None
+
+    def close_all(self) -> None:
+        with self._lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        for client in clients:
+            client.close()
 
 
 def sync(
@@ -305,8 +322,8 @@ def sync(
                 break
             except (TdxConnectionError, OSError) as exc:
                 last_error = str(exc)
-                # 换一个节点重试
-                pool._local.client = None
+                # 关闭旧连接并换一个节点重试
+                pool.reset_current()
                 time.sleep(0.3 * (attempt + 1))
             except Exception as exc:  # noqa: BLE001
                 last_error = f"{type(exc).__name__}: {exc}"
@@ -326,23 +343,26 @@ def sync(
                 progress(done, len(jobs), result)
         return result
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(run, job) for job in jobs]
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                result = future.result()
-            except Exception as exc:  # noqa: BLE001
-                summary.failed += 1
-                summary.errors.append(str(exc))
-                continue
-            summary.symbols.append(result)
-            if result.ok:
-                summary.ok += 1
-                summary.added_rows += result.added
-            else:
-                summary.failed += 1
-                if len(summary.errors) < 50:
-                    summary.errors.append(f"{result.code}: {result.error}")
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(run, job) for job in jobs]
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    result = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    summary.failed += 1
+                    summary.errors.append(str(exc))
+                    continue
+                summary.symbols.append(result)
+                if result.ok:
+                    summary.ok += 1
+                    summary.added_rows += result.added
+                else:
+                    summary.failed += 1
+                    if len(summary.errors) < 50:
+                        summary.errors.append(f"{result.code}: {result.error}")
+    finally:
+        pool.close_all()
 
     summary.finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     _save_symbol_meta(jobs, summary)
