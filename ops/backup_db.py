@@ -55,6 +55,9 @@ def backup_db(src: Path | str, dest: Path | str) -> dict:
         src_conn = sqlite3.connect(_ro_uri(source), uri=True)
         dst_conn = sqlite3.connect(str(tmp))
         src_conn.backup(dst_conn)
+        # 源库为 WAL 时 backup 会带入 WAL 文件头；切回 DELETE 让热备成品自包含，
+        # 避免只读打开（mode=ro）因缺 -shm 文件失败。
+        dst_conn.execute("PRAGMA journal_mode=DELETE")
         dst_conn.close()
         dst_conn = None
         verdict = _quick_check(tmp)
