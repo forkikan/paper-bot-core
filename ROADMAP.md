@@ -157,7 +157,7 @@ python3 examples/run_demo_backtest.py
   2. `FailClosedGate(fail_ratio: float = 0.5, min_samples: int = 1, enabled: bool = True)`：按一轮批量取数的 `(ok_count, fail_count)` 判定是否触发 Fail-Closed 熔断，提供 `evaluate(ok: int, failed: int) -> FailClosedDecision`（含 `tripped: bool`、`failure_rate: float`、`reason: str`）。当 `enabled=False` 时恒不熔断；当 `ok + failed == 0` 且 `enabled=True` 时保守触发熔断（零行情不可做决策）。
 - **必测场景**：突发消耗与令牌补充速率、非阻塞失败返回 `False`、线程并发安全、失败率恰好等于/超过/低于阈值、全失败/零样本、`enabled=False` 旁路。
 
-### [ ] S3：通知退避重试与有界 pending 补发队列
+### [x] S3：通知退避重试与有界 pending 补发队列
 
 - **新增/改动文件**：`notify/delivery.py`（或集成进 `notify/kook.py` 并保持原有函数向后兼容）、`tests/test_ops_notify.py`
 - **范围**：

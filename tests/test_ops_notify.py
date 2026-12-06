@@ -19,7 +19,7 @@ import config
 from core import trading_calendar as cal
 from core.ledger import ACCOUNT_MAIN, Ledger
 from core.matcher import MatchResult, OrderRequest
-from notify import kook
+from notify import delivery, kook
 from ops import check_doc_sync as doc_sync
 from ops import guard, health_check
 
@@ -305,6 +305,120 @@ class TestKookSafety(unittest.TestCase):
         self.assertEqual(card[0]["theme"], kook.DEFAULT_THEME)
         self.assertEqual(card[0]["modules"][0]["text"]["content"], "**告警**")
         self.assertEqual(card[0]["modules"][2]["text"]["content"], "**账户**\nmain")
+
+
+class TestReliableSender(unittest.TestCase):
+    """S3：退避重试 + 有界 pending 补发队列（零睡眠、零网络）。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "state" / "pending.json"
+        self.sleeps: list[float] = []
+        self.sleep = lambda sec: self.sleeps.append(sec)
+        self.today = "20261206"
+
+    def _sender(self, send_fn, **kwargs) -> delivery.ReliableSender:
+        kwargs.setdefault("sleep_fn", self.sleep)
+        kwargs.setdefault("date_fn", lambda: self.today)
+        return delivery.ReliableSender(send_fn, self.path, **kwargs)
+
+    def _state(self) -> dict:
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_first_send_success_does_not_sleep(self) -> None:
+        send = mock.Mock(return_value={"ok": True})
+        r = self._sender(send).send("hello")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["attempts"], 1)
+        self.assertEqual(self.sleeps, [])
+        send.assert_called_once_with("hello")
+        self.assertFalse(self.path.exists(), "成功且无待补发时不该写状态文件")
+
+    def test_second_attempt_success_sleeps_one_backoff(self) -> None:
+        send = mock.Mock(side_effect=[{"ok": False}, {"ok": True}])
+        r = self._sender(send).send("hello")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["attempts"], 2)
+        self.assertEqual(self.sleeps, [1.0])
+        self.assertFalse(self.path.exists())
+
+    def test_exhausted_retries_enqueue_message(self) -> None:
+        send = mock.Mock(return_value={"ok": False})
+        s = self._sender(send, backoffs=(0.0, 0.0))
+        r = s.send("failed-text")
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["queued"])
+        self.assertEqual(r["attempts"], 3)
+        self.assertEqual(send.call_count, 3)
+        state = self._state()
+        self.assertEqual(state["date"], "20261206")
+        self.assertEqual(state["pending"], ["failed-text"])
+
+    def test_queue_cap_evicts_oldest_and_records_count(self) -> None:
+        send = mock.Mock(return_value={"ok": False})
+        s = self._sender(send, backoffs=(), max_pending=2)
+        for i in range(3):
+            r = s.send(f"m{i}")
+        self.assertEqual(r["evicted"], 1)
+        state = self._state()
+        self.assertEqual(state["pending"], ["m1", "m2"])
+        self.assertEqual(state["dropped"], 1)
+
+    def test_flush_pending_after_recovery_clears_queue(self) -> None:
+        send = mock.Mock(return_value={"ok": False})
+        s = self._sender(send, backoffs=())
+        s.send("old")
+        send.reset_mock()
+        send.return_value = {"ok": True}
+        rep = s.flush_pending()
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["delivered"], 1)
+        self.assertEqual(rep["remaining"], 0)
+        send.assert_called_once_with("old")
+        self.assertEqual(self._state()["pending"], [])
+
+    def test_send_flushes_pending_before_new_message(self) -> None:
+        send = mock.Mock(return_value={"ok": False})
+        s = self._sender(send, backoffs=())
+        s.send("old")
+        send.reset_mock()
+        send.return_value = {"ok": True}
+        r = s.send("new")
+        self.assertTrue(r["ok"])
+        self.assertEqual([call.args[0] for call in send.call_args_list], ["old", "new"])
+        self.assertEqual(self._state()["pending"], [])
+
+    def test_cross_day_clears_stale_pending(self) -> None:
+        send = mock.Mock(return_value={"ok": False})
+        s = self._sender(send, backoffs=())
+        s.send("yesterday")
+        self.today = "20261207"
+        send.reset_mock()
+        send.return_value = {"ok": True}
+        rep = s.flush_pending()
+        self.assertEqual(rep["delivered"], 0)
+        self.assertEqual(rep["remaining"], 0)
+        send.assert_not_called(), "隔日不该补发昨日交易卡"
+        state = self._state()
+        self.assertEqual(state["date"], "20261207")
+        self.assertEqual(state["pending"], [])
+
+    def test_send_exception_is_failure_and_enqueues(self) -> None:
+        send = mock.Mock(side_effect=RuntimeError("network down"))
+        s = self._sender(send, backoffs=())
+        r = s.send("x")
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["queued"])
+        self.assertEqual(self._state()["pending"], ["x"])
+
+    def test_corrupt_state_degrades_to_empty_queue(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("{broken", encoding="utf-8")
+        send = mock.Mock(return_value={"ok": True})
+        rep = self._sender(send, backoffs=()).flush_pending()
+        self.assertEqual(rep["delivered"], 0)
+        self.assertEqual(rep["remaining"], 0)
 
 
 if __name__ == "__main__":
