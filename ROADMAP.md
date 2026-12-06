@@ -194,7 +194,7 @@ python3 examples/run_demo_backtest.py
      - 通过原子目录锁（`.rotate.lock`）防止并发重入，退出时自动释放；支持 `--dry-run`。
 - **必测场景**：WAL 模式下带未 checkpoint 数据的热备与校验、源库缺失返回 2、归档前后原文件 inode 不变且内容归零、超期旧归档清理、`--dry-run` 不修改任何文件、锁冲突直接跳过。
 
-### [ ] S6：健康巡检补齐三项通用硬检
+### [x] S6：健康巡检补齐三项通用硬检
 
 - **改动文件**：`ops/health_check.py`、`tests/test_ops_notify.py`
 - **范围**：

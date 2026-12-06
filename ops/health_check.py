@@ -9,6 +9,9 @@
     ⑤ 进程     `config.PROCESS_PATTERNS` 里登记的常驻进程是否在跑
     ⑥ 行情源   可选联网探测（`--online`），默认跳过，保证离线环境可跑
 
+另有三项「通用硬检」按 `--hardening` 显式启用（默认关闭，保证既有输出逐字不变）：
+数据目录可写探针（`fsync`）、SQLite `quick_check`、HTTP Date 时钟偏差（仅 `--online`）。
+
 设计口径：
 
 * 每项独立 `try/except`，**一项炸不影响其它项**——巡检自己崩掉是最糟的情况。
@@ -26,16 +29,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import config
 
-__all__ = ["check_calendar", "check_db", "check_disk", "check_processes", "check_reconcile", "run_health_check"]
+__all__ = [
+    "check_calendar", "check_clock_drift", "check_db", "check_db_integrity",
+    "check_disk", "check_disk_write", "check_processes", "check_reconcile",
+    "run_health_check",
+]
 
 LEVELS = {"ok": 0, "warn": 1, "fail": 2}
 
@@ -279,10 +288,93 @@ def check_quotes(timeout: float = 3.0) -> dict:
     return _item("quotes", "行情源", level, lines)
 
 
+# ---------------------------------------------------------------- 通用硬检（--hardening）
+
+
+def check_disk_write(root: Path | str | None = None) -> dict:
+    """在数据目录写探针并 `fsync` 后删除，捕获「没满但已被只读重挂载」的静默故障。"""
+    base = Path(root) if root is not None else Path(config.DATA_DIR)
+    tmp: Path | None = None
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=str(base), prefix=".health-probe.", suffix=".tmp")
+        tmp = Path(name)
+        try:
+            os.write(fd, b"ok")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        tmp.unlink()
+        tmp = None
+        return _item("disk_write", "数据目录可写", "ok", [f"{base}：探针写 + fsync 成功"])
+    except Exception as exc:  # noqa: BLE001 —— 巡检项自己不能把整轮带崩
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        return _item(
+            "disk_write", "数据目录可写", "fail",
+            [f"{base}：探针失败（{type(exc).__name__}: {exc}）"],
+        )
+
+
+def check_db_integrity(db_path: Path | str | None = None) -> dict:
+    """只读 `PRAGMA quick_check`；库不存在沿用 warn，损坏报 fail。"""
+    path = Path(db_path).expanduser() if db_path else Path(config.DATA_DIR) / "paper.db"
+    if not path.is_file():
+        return _item("db_integrity", "账本完整性", "warn", [f"{path} 不存在（首次运行会创建）"])
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            verdict = str(conn.execute("PRAGMA quick_check").fetchone()[0])
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return _item("db_integrity", "账本完整性", "fail", [f"无法校验：{exc}"])
+    if verdict.lower() != "ok":
+        return _item("db_integrity", "账本完整性", "fail", [f"quick_check={verdict}"])
+    return _item("db_integrity", "账本完整性", "ok", [f"quick_check={verdict}"])
+
+
+def check_clock_drift(max_skew: float = 10.0, *, fetch_fn=None) -> dict:
+    """用 HTTP `Date` 响应头对照本机时钟；偏差超阈值报 warn。`fetch_fn` 可注入。"""
+    try:
+        if fetch_fn is None:
+            import urllib.request
+            from email.utils import parsedate_to_datetime
+
+            req = urllib.request.Request("https://www.example.com", method="HEAD")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                server = parsedate_to_datetime(resp.headers["Date"])
+        else:
+            server = fetch_fn()
+        if isinstance(server, str):
+            from email.utils import parsedate_to_datetime
+
+            server = parsedate_to_datetime(server)
+        if isinstance(server, (int, float)):
+            server = datetime.fromtimestamp(server, tz=timezone.utc)
+        elif server.tzinfo is None:
+            server = server.replace(tzinfo=timezone.utc)
+        skew = abs((server - datetime.now(timezone.utc)).total_seconds())
+        level = "warn" if skew > max_skew else "ok"
+        return _item("clock", "系统时钟", level, [f"与 HTTP Date 相差 {skew:.1f}s（阈值 {max_skew:.1f}s）"])
+    except Exception as exc:  # noqa: BLE001 —— 取不到时间只算 warn，不阻断巡检
+        return _item("clock", "系统时钟", "warn", [f"无法获取 HTTP Date：{type(exc).__name__}: {exc}"])
+
+
 # ---------------------------------------------------------------- 汇总
 
 
-def run_health_check(*, db: Path | str | None = None, online: bool = False, timeout: float = 3.0) -> dict:
+def run_health_check(
+    *,
+    db: Path | str | None = None,
+    online: bool = False,
+    timeout: float = 3.0,
+    hardening: bool = False,
+    clock_fetch_fn=None,
+) -> dict:
     checks = [
         check_disk(),
         check_db(db),
@@ -290,6 +382,10 @@ def run_health_check(*, db: Path | str | None = None, online: bool = False, time
         check_calendar(),
         check_processes(),
     ]
+    if hardening:
+        checks[1:1] = [check_disk_write(), check_db_integrity(db)]
+        if online:
+            checks.append(check_clock_drift(fetch_fn=clock_fetch_fn))
     if online:
         checks.append(check_quotes(timeout))
     level = _worst(*(c["level"] for c in checks))
@@ -310,10 +406,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="离线健康巡检")
     ap.add_argument("--db", default=None, help="账本路径（默认 DATA_DIR/paper.db）")
     ap.add_argument("--online", action="store_true", help="额外探测行情源（需要联网）")
+    ap.add_argument("--hardening", action="store_true", help="额外执行三项通用硬检（可写探针/库完整性/时钟）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     args = ap.parse_args(argv)
 
-    rep = run_health_check(db=args.db, online=args.online)
+    rep = run_health_check(db=args.db, online=args.online, hardening=args.hardening)
     print(json.dumps(rep, ensure_ascii=False, indent=2) if args.json else format_report(rep))
     return 0 if rep["ok"] else 1
 

@@ -12,6 +12,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -419,6 +420,85 @@ class TestReliableSender(unittest.TestCase):
         rep = self._sender(send, backoffs=()).flush_pending()
         self.assertEqual(rep["delivered"], 0)
         self.assertEqual(rep["remaining"], 0)
+
+
+class TestHealthHardening(unittest.TestCase):
+    """S6：三项通用硬检（注入路径 / fetch_fn，不碰 runtime/、不联网）。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_disk_write_ok_and_fails_on_blocker(self) -> None:
+        rep = health_check.check_disk_write(self.root)
+        self.assertEqual(rep["level"], "ok")
+        self.assertEqual(list(self.root.glob(".health-probe.*")), [])
+        blocker = self.root / "blocker"
+        blocker.write_text("x", encoding="utf-8")
+        self.assertEqual(health_check.check_disk_write(blocker)["level"], "fail")
+
+    def test_db_integrity_ok_missing_and_corrupt(self) -> None:
+        good = self.root / "good.db"
+        conn = sqlite3.connect(str(good))
+        conn.close()
+        self.assertEqual(health_check.check_db_integrity(good)["level"], "ok")
+        self.assertEqual(
+            health_check.check_db_integrity(self.root / "missing.db")["level"], "warn"
+        )
+        bad = self.root / "bad.db"
+        bad.write_bytes(b"not a sqlite database")
+        self.assertEqual(health_check.check_db_integrity(bad)["level"], "fail")
+
+    def test_clock_drift_ok_and_warn(self) -> None:
+        rep_ok = health_check.check_clock_drift(
+            fetch_fn=lambda: datetime.now(timezone.utc)
+        )
+        self.assertEqual(rep_ok["level"], "ok")
+        rep_warn = health_check.check_clock_drift(
+            fetch_fn=lambda: datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+        self.assertEqual(rep_warn["level"], "warn")
+
+    def test_clock_drift_fetch_failure_is_warn(self) -> None:
+        def boom():
+            raise RuntimeError("offline")
+
+        rep = health_check.check_clock_drift(fetch_fn=boom)
+        self.assertEqual(rep["level"], "warn")
+
+    @staticmethod
+    def _stub(key: str) -> dict:
+        return TestHealthCheck._item(key, "ok")
+
+    def test_hardening_opt_in_and_clock_online_only(self) -> None:
+        clock = mock.Mock(return_value=self._stub("clock"))
+        patchers = [
+            mock.patch.object(health_check, "check_disk_write", return_value=self._stub("disk_write")),
+            mock.patch.object(health_check, "check_db_integrity", return_value=self._stub("db_integrity")),
+            mock.patch.object(health_check, "check_clock_drift", clock),
+        ]
+        for p in patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+        rep = health_check.run_health_check(hardening=True, online=False)
+        keys = [i["key"] for i in rep["items"]]
+        self.assertIn("disk_write", keys)
+        self.assertIn("db_integrity", keys)
+        self.assertNotIn("clock", keys)
+        clock.assert_not_called()
+
+        rep_online = health_check.run_health_check(hardening=True, online=True)
+        self.assertIn("clock", [i["key"] for i in rep_online["items"]])
+        clock.assert_called_once()
+
+    def test_default_run_is_byte_for_byte_unchanged(self) -> None:
+        rep = health_check.run_health_check(db=self.root / "missing.db")
+        self.assertEqual(
+            [i["key"] for i in rep["items"]],
+            ["disk", "db", "reconcile", "calendar", "process"],
+        )
 
 
 if __name__ == "__main__":
