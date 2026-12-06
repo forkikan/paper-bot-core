@@ -1,7 +1,7 @@
-"""Unit tests for core.indicators (T1).
+"""Unit tests for core.indicators.
 
 Covers every public indicator with hand-computed reference values, insufficient /
-invalid sample handling, and the boundary cases listed in ROADMAP.md T1.
+invalid sample handling, and edge-case inputs.
 Standard library only; no network, no filesystem side effects.
 """
 

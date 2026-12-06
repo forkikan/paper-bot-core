@@ -1,16 +1,12 @@
-"""脱敏门禁：扫描全仓库文本文件，命中任何私有/策略词即失败。
+"""隐私与凭据扫描门禁：扫描全仓库文本文件，命中敏感路径、内网地址或疑似凭据即失败。
 
-开源一个从生产仓库抽出来的底座，最大的风险不是「代码写得不好」，而是**某一行
-注释里留着真实的环境路径、账号、或者策略专名**。这类泄露不会让测试变红，也不会
-让程序报错——它会安安静静地跟着代码被推上公网。
-
-所以把它做成自动门禁：`--strict` 时命中即退出 1，可以直接挂在 CI / pre-commit 上。
+这类泄露不会让功能单测变红，也不会触发运行时报错，容易随代码一起提交。
+`--strict` 时命中即退出 1，可直接挂在 CI 或 pre-commit 上。
 
 规则分层：
 
-    identity   个人环境 / 账号 / 内网地址 —— 最严重，必须 0 命中
-    strategy   策略与研究方法专名 —— 同上，属于核心资产
-    secret     形似真实凭据的长随机串 —— 高熵兜底，误报可豁免
+    identity   本机路径 / 内网地址 / 主机与设备名 —— 必须 0 命中
+    secret     形似真实凭据的 Bot token 或高熵长串 —— 误报可逐行豁免
 
 豁免方式：在该行行尾写 `# privacy-ok: 理由`。豁免只对当行生效，且会在报告里
 单独列出（豁免本身也要被人工看到）。
@@ -165,7 +161,7 @@ def format_report(rep: dict, *, show_allowed: bool = False) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="脱敏门禁：扫描私有标识 / 策略专名 / 疑似凭据")
+    ap = argparse.ArgumentParser(description="隐私扫描门禁：检查本机路径 / 内网标识 / 疑似凭据")
     ap.add_argument("--path", default=None, help="只扫这个文件或目录")
     ap.add_argument("--strict", action="store_true", help="有任何命中即返回 1（CI 用）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
