@@ -55,13 +55,14 @@ python3 -m core.trading_calendar --freeze     # 是否处于变更冻结窗口
 
 ## 4. 提交前验收与 CI
 
-本地提交前与 GitHub Actions（`.github/workflows/ci.yml`）执行同一组四项门禁，本地全部通过后再推送：
+本地提交前与 GitHub Actions（`.github/workflows/ci.yml`）执行同一组五项门禁，本地全部通过后再推送：
 
 ```bash
 python3 -m unittest discover -s tests -t .
 python3 -m ops.privacy_scan --strict
 python3 -m ops.check_doc_sync
 python3 examples/run_demo_backtest.py
+python3 examples/run_reliability_demo.py
 ```
 
 ## 5. 回滚顺序

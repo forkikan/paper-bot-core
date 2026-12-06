@@ -11,7 +11,8 @@
 ```bash
 git clone https://github.com/forkikan/paper-bot-core.git
 cd paper-bot-core
-python3 examples/run_demo_backtest.py   # 离线可跑，无需安装依赖
+python3 examples/run_demo_backtest.py        # 离线回测 + 三账一致性校验
+python3 examples/run_reliability_demo.py     # 离线故障注入演练（熔断 / 补发 / 看门狗 / 对账）
 ```
 
 Demo 使用固定随机种子跑 80 个交易日（`ma_cross` 示例策略），结束时自动校验三本账一致性：
@@ -57,6 +58,7 @@ flowchart TB
         HC["ops/health_check.py"]
         RC["ops/reconcile.py"]
         GD["ops/guard.py"]
+        WD["ops/watchdog.py"]
         DS["ops/check_doc_sync.py"]
         PS["ops/privacy_scan.py"]
     end
@@ -127,6 +129,19 @@ python3 -m ops.reconcile --db runtime/paper.db --json   # JSON 输出
 - 次年休市公告发布后，可在 `runtime/cn_holidays.json` 放置覆盖表（支持 `holidays` 与 `extra_open` 字段），无需改代码，文件损坏时安全退化回静态表；
 - 交易日 `09:15–15:05` 处于变更冻结窗（`python3 -m core.trading_calendar --freeze` 返回码 `3`），避免盘中改配置导致当日回放与已入账记录不一致。
 
+### 5. 无人值守看门狗、外部心跳与告警降噪
+
+定时任务常有两类静默盲区：进程活着、cron 返回 0 但业务进度不推进，以及整机断网或 cron 停摆导致本机告警发不出去。对应原语放在 `ops/` 与 `notify/`：
+
+- **`ops/watchdog.py`**：只读比对状态文件中的进度刻度（滞后超过 `max_lag` 告警并按日去重，主任务持锁运行时自动跳过），同时提供 Healthchecks 兼容的外部死人开关心跳（`ok` / `start` / `fail`，网络失败不阻断主流程）；
+- **`notify/mute.py` + `notify/delivery.py`**：外围运维告警支持限时静音，但 `trade` 类信号硬放行；通道抖动时退避重试并落盘有界 pending 队列，恢复后优先补发当日未发消息（跨日自动清空）。
+
+可直接运行离线故障注入演练验证整条防线闭环：
+
+```bash
+python3 examples/run_reliability_demo.py
+```
+
 ---
 
 ## 策略接口
@@ -162,6 +177,7 @@ python3 -m unittest discover -s tests -t .   # 单元测试与端到端回测校
 python3 -m ops.privacy_scan --strict         # 敏感路径 / 凭据扫描（命中即失败）
 python3 -m ops.check_doc_sync                # README 模块清单与磁盘文件一致性检查
 python3 -m ops.health_check                  # 离线健康巡检（加 --online 才联网）
+python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零联网）
 ```
 
 本仓库代码采用 AI 协同开发，架构边界、故障模型与验收标准由人工定义，协作红线与提交约束写在 [AGENTS.md](AGENTS.md)，并通过上述单测、脱敏扫描与文档同步检查强制校验。

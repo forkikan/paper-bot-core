@@ -1,6 +1,6 @@
 name: CI
 
-# 四条固定验收命令，零 pip install：全仓只用 Python 标准库。
+# 五条固定验收命令，零 pip install：全仓只用 Python 标准库。
 on:
   push:
     branches: [main]
@@ -28,14 +28,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: 1/4 全量单测
+      - name: 1/5 全量单测
         run: python3 -m unittest discover -s tests -t .
 
-      - name: 2/4 隐私扫描
+      - name: 2/5 隐私扫描
         run: python3 -m ops.privacy_scan --strict
 
-      - name: 3/4 文档同步检查
+      - name: 3/5 文档同步检查
         run: python3 -m ops.check_doc_sync
 
-      - name: 4/4 示例回测
+      - name: 4/5 示例回测
         run: python3 examples/run_demo_backtest.py
+
+      - name: 5/5 可靠性故障注入演练
+        run: python3 examples/run_reliability_demo.py
