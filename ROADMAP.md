@@ -203,7 +203,7 @@ python3 examples/run_demo_backtest.py
   - `check_clock_drift(max_skew=10.0, *, fetch_fn=None)`：仅在 `--online` 模式启用（默认离线跳过），通过 HTTP `Date` 响应头检测本机时钟偏差，超阈值报 `warn`（支持 `fetch_fn` 注入，单测不联网）。
 - **必测场景**：只读目录/阻挡文件触发 `check_disk_write` 报 `fail`、损坏 SQLite 触发 `check_db_integrity` 报 `fail`、时钟偏移超限报 `warn` 与离线模式跳过。
 
-### [ ] S7：收盘只读对账告警钩子与当日去重
+### [x] S7：收盘只读对账告警钩子与当日去重
 
 - **改动文件**：`ops/reconcile.py`、`tests/test_ledger_reconcile.py`
 - **范围**：

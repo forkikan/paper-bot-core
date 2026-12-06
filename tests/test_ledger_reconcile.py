@@ -18,6 +18,7 @@ from unittest import mock
 from core import state_ledger
 from core.ledger import ACCOUNT_MAIN, Ledger
 from core.matcher import MatchResult, OrderRequest
+from notify import kook
 from ops import reconcile as reconcile_mod
 
 
@@ -334,6 +335,113 @@ class TestStateLedger(unittest.TestCase):
         self.assertEqual(summary["k1"], {"days": 2, "first": "2026-11-25", "last": "2026-11-26", "with_decision": 1})
         self.assertEqual(summary["k2"]["days"], 1)
         self.assertTrue(state_ledger.check_integrity(self.path)["ok"])
+
+
+class TestReconcileAlert(_LedgerTestCase):
+    """S7：收盘对账告警钩子与当日去重（临时库 + 注入 today，零网络）。"""
+
+    def _seed(self) -> None:
+        buy = _match("BUY", 10.0, 1000, fee=5.0)
+        self.ledger.apply_trade(ACCOUNT_MAIN, buy, _order(buy), "2026-11-25")
+        self.ledger.rollover_t1("2026-11-26")
+        sell = _match("SELL", 12.0, 400, fee=4.0, tax=2.0)
+        self.ledger.apply_trade(ACCOUNT_MAIN, sell, _order(sell), "2026-11-26")
+
+    def _tamper(self) -> None:
+        self.mutate("UPDATE accounts SET cash=cash+100 WHERE account_id=?", (ACCOUNT_MAIN,))
+
+    def test_clean_book_is_silent(self) -> None:
+        self._seed()
+        notify = mock.Mock()
+        state = self.root / "alert_state.json"
+        rep = reconcile_mod.reconcile_and_alert(
+            self.db, ACCOUNT_MAIN, notify=notify, state_path=state, today="2026-11-30"
+        )
+        self.assertTrue(rep["ok"])
+        self.assertFalse(rep["alerted"])
+        notify.assert_not_called()
+        self.assertFalse(state.exists())
+
+    def test_first_diff_alerts_once(self) -> None:
+        self._seed()
+        self._tamper()
+        notify = mock.Mock()
+        state = self.root / "alert_state.json"
+        rep = reconcile_mod.reconcile_and_alert(
+            self.db, ACCOUNT_MAIN, notify=notify, state_path=state, today="2026-11-30"
+        )
+        self.assertFalse(rep["ok"])
+        self.assertTrue(rep["alerted"])
+        notify.assert_called_once()
+        self.assertIn("账户=main", notify.call_args.args[0])
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["date"], "2026-11-30")
+        self.assertEqual(saved["sent"], [ACCOUNT_MAIN])
+
+    def test_same_day_repeat_is_deduped(self) -> None:
+        self._seed()
+        self._tamper()
+        notify = mock.Mock()
+        state = self.root / "alert_state.json"
+        kwargs = dict(
+            notify=notify, state_path=state, today="2026-11-30"
+        )
+        reconcile_mod.reconcile_and_alert(self.db, ACCOUNT_MAIN, **kwargs)
+        second = reconcile_mod.reconcile_and_alert(self.db, ACCOUNT_MAIN, **kwargs)
+        self.assertFalse(second["alerted"])
+        notify.assert_called_once()
+
+    def test_next_day_alerts_again(self) -> None:
+        self._seed()
+        self._tamper()
+        notify = mock.Mock()
+        state = self.root / "alert_state.json"
+        reconcile_mod.reconcile_and_alert(
+            self.db, ACCOUNT_MAIN, notify=notify, state_path=state, today="2026-11-30"
+        )
+        rep = reconcile_mod.reconcile_and_alert(
+            self.db, ACCOUNT_MAIN, notify=notify, state_path=state, today="2026-12-01"
+        )
+        self.assertTrue(rep["alerted"])
+        self.assertEqual(notify.call_count, 2)
+
+    def test_no_notify_is_safe(self) -> None:
+        self._seed()
+        self._tamper()
+        rep = reconcile_mod.reconcile_and_alert(self.db, ACCOUNT_MAIN)
+        self.assertFalse(rep["ok"])
+        self.assertFalse(rep["alerted"])
+
+    def test_corrupt_state_degrades_to_alert(self) -> None:
+        self._seed()
+        self._tamper()
+        state = self.root / "alert_state.json"
+        state.write_text("{broken", encoding="utf-8")
+        notify = mock.Mock()
+        rep = reconcile_mod.reconcile_and_alert(
+            self.db, ACCOUNT_MAIN, notify=notify, state_path=state, today="2026-11-30"
+        )
+        self.assertTrue(rep["alerted"])
+        notify.assert_called_once()
+
+    def test_cli_notify_and_alert_state(self) -> None:
+        self._seed()
+        state = self.root / "alert_state.json"
+        with mock.patch.object(kook, "send_text", return_value={"ok": True}) as send:
+            with contextlib.redirect_stdout(io.StringIO()):
+                clean = reconcile_mod.main([
+                    "--db", str(self.db), "--notify", "--alert-state", str(state)
+                ])
+            self.assertEqual(clean, 0)
+            send.assert_not_called()
+
+            self._tamper()
+            with contextlib.redirect_stdout(io.StringIO()):
+                bad = reconcile_mod.main([
+                    "--db", str(self.db), "--notify", "--alert-state", str(state)
+                ])
+            self.assertEqual(bad, 1)
+            send.assert_called_once()
 
 
 if __name__ == "__main__":

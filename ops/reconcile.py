@@ -17,8 +17,10 @@
     python3 -m ops.reconcile --db runtime/paper.db
     python3 -m ops.reconcile --db runtime/paper.db --account main --json
     python3 -m ops.reconcile --db runtime/paper.db --as-of 2026-11-27   # 只回放到该日
+    python3 -m ops.reconcile --db runtime/paper.db --notify --alert-state runtime/state/alert.json
 
-退出码：0 = 一致；1 = 有差异；2 = 库/表不可读。
+`--notify` / `--alert-state` 是可选告警钩子：仅在有差异时推送，同一自然日同一账户
+只推一次；不传时 CLI 行为逐字不变。退出码：0 = 一致；1 = 有差异；2 = 库/表不可读。
 """
 
 from __future__ import annotations
@@ -27,10 +29,13 @@ import argparse
 import json
 import sqlite3
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__all__ = ["Diff", "Report", "reconcile"]
+from core.atomic_io import atomic_write_json
+
+__all__ = ["Diff", "Report", "reconcile", "reconcile_and_alert"]
 
 CASH_TOL = 0.01      # 分位以下的浮点误差不算差异
 SHARE_TOL = 0        # 股数必须是整数精确相等
@@ -226,6 +231,62 @@ def reconcile(db_path: Path | str, account_id: str = "main", as_of: str | None =
     return rep
 
 
+# ---------------------------------------------------------------- 告警钩子（可选）
+
+
+def reconcile_and_alert(
+    db_path: Path | str,
+    account_id: str,
+    *,
+    notify=None,
+    state_path: Path | str | None = None,
+    today: str | None = None,
+) -> dict:
+    """对账 + 可选告警。仅差异时推送；同一自然日同一账户只推一次。
+
+    `state_path` 用 `core.atomic_io.atomic_write_json` 落盘，状态损坏时按「没推过」
+    处理——多推一条好过永远静音。不传 `notify` 时纯对账，行为与原 `reconcile` 一致。
+    """
+    rep = reconcile(db_path, account_id)
+    day = str(today) if today is not None else time.strftime("%Y-%m-%d")
+    out = {
+        "ok": rep.ok,
+        "account_id": account_id,
+        "date": day,
+        "alerted": False,
+        "diffs": len(rep.diffs),
+        "error": "",
+    }
+    if rep.ok or notify is None:
+        return out
+
+    state_file = Path(state_path) if state_path is not None else None
+    sent: list[str] = []
+    if state_file is not None:
+        try:
+            raw = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and str(raw.get("date") or "") == day:
+                stored = raw.get("sent")
+                sent = [str(x) for x in stored] if isinstance(stored, list) else []
+        except (OSError, ValueError, TypeError):
+            sent = []                    # 状态坏了按未推过处理
+    if account_id in sent:
+        return out
+
+    try:
+        notify(format_report(rep))
+    except Exception as exc:  # noqa: BLE001 —— 通知失败不能把对账结果变成异常
+        out["error"] = f"通知失败：{type(exc).__name__}: {exc}"
+        return out
+    out["alerted"] = True
+
+    if state_file is not None:
+        if account_id not in sent:
+            sent.append(account_id)
+        atomic_write_json(state_file, {"date": day, "sent": sent})
+    return out
+
+
 # ---------------------------------------------------------------- 展示
 
 
@@ -254,9 +315,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--account", default="main", help="账户 id（默认 main）")
     ap.add_argument("--as-of", default=None, help="只回放该交易日（含）之前的流水，YYYY-MM-DD")
     ap.add_argument("--json", action="store_true", help="输出 JSON 而不是文本报告")
+    ap.add_argument("--notify", action="store_true", help="有差异时推送告警（默认不推送）")
+    ap.add_argument("--alert-state", default=None, help="告警去重状态文件（配 --notify 使用）")
     args = ap.parse_args(argv)
 
     try:
+        if args.notify:
+            from notify import kook
+
+            def _notify(text: str) -> dict:
+                return kook.send_text(text, dry_run=False)
+
+            outcome = reconcile_and_alert(
+                args.db, args.account,
+                notify=_notify, state_path=args.alert_state,
+            )
+            print(json.dumps(outcome, ensure_ascii=False, indent=2) if args.json
+                  else f"对账 {'一致' if outcome['ok'] else '有差异'}｜告警 {'已推送' if outcome['alerted'] else '未推送'}")
+            return 0 if outcome["ok"] else 1
+
         rep = reconcile(args.db, args.account, args.as_of)
     except (FileNotFoundError, RuntimeError, sqlite3.Error) as exc:
         print(f"对账无法执行：{exc}", file=sys.stderr)
