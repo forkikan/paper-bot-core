@@ -167,7 +167,7 @@ python3 examples/run_demo_backtest.py
     - 下次调用 `flush_pending()` / 发送新消息前优先补发当日未发队列；跨日（`date_fn()` 变化）自动清零旧日过期队列，避免隔天补发昨日交易卡误导人。
 - **必测场景**：首次成功不 sleep、第 2 次重试成功、全部失败入队、队列满 20 条淘汰最旧、后续网络恢复成功补发并清空、`date_fn` 跨日自动清零过期项。
 
-### [ ] S4：告警降噪状态机 `notify/mute.py`
+### [x] S4：告警降噪状态机 `notify/mute.py`
 
 - **新增文件**：`notify/mute.py`、`tests/test_mute.py`
 - **范围**：
