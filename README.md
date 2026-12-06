@@ -256,6 +256,7 @@ class MyStrategy(Strategy):
 ## 模块清单
 
 <!-- MODULES:BEGIN -->
+- `core/atomic_io.py`
 - `core/engine.py`
 - `core/indicators.py`
 - `core/ledger.py`
@@ -277,6 +278,10 @@ class MyStrategy(Strategy):
 
 `core/metrics.py` 的五个绩效函数（年化收益、夏普、卡玛、胜率、盈亏比）在样本不足时返回 `None`
 而非 0；`BacktestResult` 以只读属性暴露它们，并可用 `to_dict()` / `export_json(path)` 导出报告。
+
+`core/atomic_io.py` 提供 `atomic_write_bytes` / `atomic_write_text` / `atomic_write_json`：
+同目录临时文件 → `fsync` → `os.replace`，任一步失败清理 `.tmp` 且保留旧文件；交易日历探针
+缓存、进程守护计数与除权缓存均通过它落盘。
 
 `notify/kook.py` 是可选的通知出口（默认 dry-run），`ops/` 是运维与门禁工具，
 `examples/` 是 Demo，`tests/` 是单测。

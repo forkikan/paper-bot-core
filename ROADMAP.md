@@ -137,7 +137,7 @@ python3 examples/run_demo_backtest.py
 以下任务均源自边缘设备实盘演练中验证过的通用基础设施，**严格去策略化、去私有路径、仅用标准库**。
 每个单号独立提交（1 单 = 1 commit），所有新增开关与环境变量统一使用 `PBC_*` 前缀。
 
-### [ ] S1：统一原子落盘原语 `core/atomic_io.py`
+### [x] S1：统一原子落盘原语 `core/atomic_io.py`
 
 - **新增文件**：`core/atomic_io.py`（须同步登记到 `README.md` 模块清单）、`tests/test_atomic_io.py`
 - **改造文件**：`core/trading_calendar.py`、`ops/guard.py`、`tdx/adjust.py`（将原有散落的临时文件/直写 JSON 统一迁到 `atomic_write_json`）

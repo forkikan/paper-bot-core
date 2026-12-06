@@ -32,6 +32,8 @@ import sys
 import time
 from pathlib import Path
 
+from core.atomic_io import atomic_write_json
+
 __all__ = ["alive", "bump_counter", "guard_once"]
 
 DAILY_CAP = 5
@@ -59,10 +61,7 @@ def bump_counter(state_path: Path, today: str) -> int:
         data = {"date": today, "n": 0}
     data["n"] = int(data.get("n") or 0) + 1
     try:
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        tmp.replace(state_path)          # 原子替换，避免半截 JSON
+        atomic_write_json(state_path, data)
     except Exception:
         pass
     return data["n"]

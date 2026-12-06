@@ -18,8 +18,8 @@
      超时 / HTTP 异常 / 解析失败一律返回「交易日 + uncertain」，不写休市缓存、允许后续
      轮次重试，让主流程继续跑并由原有数据源告警兜底。
 
-缓存：`config.DATA_DIR/live/calendar_probe.json`，按 `YYYYMMDD` 键，原子写（同目录临时
-文件 + `os.replace`）。当天一旦自证成功，后续每分钟的调用零网络请求。
+缓存：`config.DATA_DIR/live/calendar_probe.json`，按 `YYYYMMDD` 键，经 `core.atomic_io`
+原子写（同目录临时文件 + `fsync` + `os.replace`）。当天一旦自证成功，后续每分钟的调用零网络请求。
 
 典型用法（定时任务入口）::
 
@@ -32,13 +32,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
-import tempfile
 import urllib.request
 from datetime import date, datetime
 from pathlib import Path
+
+from core.atomic_io import atomic_write_json
 
 try:                       # 仓库根在 sys.path 时正常导入；单测/独立脚本下退化到默认值
     import config
@@ -209,10 +209,12 @@ def _read_probe_cache() -> dict:
 
 
 def _write_probe_cache(day8: str, is_trading: bool, probe_date: str, source: str) -> None:
-    """原子写：同目录临时文件 + os.replace。写失败只影响缓存命中率，不影响判定。"""
+    """原子写（core.atomic_io：同目录临时文件 + fsync + os.replace）。
+
+    写失败只影响缓存命中率，不影响判定。
+    """
     p = probe_cache_path()
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
         data = _read_probe_cache()
         data[day8] = {
             "date": day8,
@@ -225,17 +227,7 @@ def _write_probe_cache(day8: str, is_trading: bool, probe_date: str, source: str
         if len(data) > 30:
             for k in sorted(data)[:-30]:
                 data.pop(k, None)
-        fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".calendar_probe.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, p)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(p, data)
     except Exception:      # noqa: BLE001 —— 缓存写不进去就算了，不能拖垮判定
         pass
 

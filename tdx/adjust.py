@@ -20,6 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import config
+from core.atomic_io import atomic_write_json
 from .client import TdxClient
 from .protocol import Bar, XdxrEvent
 from .store import market_id, symbol_key
@@ -31,7 +32,6 @@ def xdxr_cache_path(code: str, market: int | None = None) -> Path:
 
 def save_xdxr(code: str, events: list[XdxrEvent], market: int | None = None) -> None:
     path = xdxr_cache_path(code, market)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = [
         {
             "date": event.date,
@@ -44,7 +44,7 @@ def save_xdxr(code: str, events: list[XdxrEvent], market: int | None = None) -> 
         }
         for event in events
     ]
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(path, payload, ensure_ascii=False, indent=2)
 
 
 def load_xdxr(
