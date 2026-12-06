@@ -181,7 +181,7 @@ python3 examples/run_demo_backtest.py
     - `should_deliver(category: str, *, now=None, state_path=None) -> bool`：**硬不变量**——`category == "trade"`（交易信号）无论是否静音一律返回 `True`；仅外围运维告警（如 `"ops"` / `"health"` / `"guard"`）受静音压制。
 - **必测场景**：时长解析、12 小时上限截断、到期自动解除、取消词立即解除、损坏 JSON 安全退化为未静音、`should_deliver("trade")` 静音期间恒为 `True`。
 
-### [ ] S5：WAL 安全在线热备与 copytruncate 日志轮转
+### [x] S5：WAL 安全在线热备与 copytruncate 日志轮转
 
 - **新增文件**：`ops/backup_db.py`、`ops/rotate_logs.py`、`tests/test_ops_maintenance.py`
 - **范围**：
