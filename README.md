@@ -1,91 +1,20 @@
 # paper-bot-core
 
-一个**零第三方依赖**的 A 股模拟盘工程底座：交易日历、多源行情、涨跌停撮合、双账本对账、
-审计日志，以及一套**能约束 AI 协同开发**的门禁。
+零第三方依赖的 A 股日频模拟盘与边缘任务可靠性底座（Python 3.10+ 标准库 + SQLite）。
 
-它不是策略库，也不是交易系统。它解决的是「策略之外的所有事」——那些写起来枯燥、但
-一旦出错就会让所有回测结论失真的部分。
-
-> 定位：**在边缘设备上跑得动、在无人值守下不出静默错误、被 AI 改过之后仍然可验证。**
-
----
-
-## 为什么值得一看
-
-绝大多数「量化框架」把精力花在策略表达力上，而生产环境的真实故障是这样的：
-
-| 真实故障 | 常见框架的反应 | 本项目的做法 |
-| --- | --- | --- |
-| 行情源挂起，整链每跳都死等自己的 timeout | 卡住 | `ChainBudget` 整链预算，按剩余时间分配每跳 timeout |
-| 已知挂掉的源被反复撞 | 每次都重试一遍 | `SourceCircuit` 源级短冷却（5s / 限流 20s），成功即清零 |
-| 跨年后假日表没更新，把春节当交易日 | 静默错 | `ops.health_check` 报「静态表未覆盖今年」 |
-| 汇总表与流水对不上，净值从此偏移 | 无人发现 | `ops.reconcile` 回放流水重建现金与持仓，对不上就退出 1 |
-| 进程崩了被 cron 默默拉起，**没人知道** | 无感 | `ops.guard` 拉起后推一条告警，当日限流防刷屏 |
-| 盘中改了参数，上午的意图和已入账的对不上 | 难复现 | `in_change_freeze()` 交易日 09:15–15:05 拒绝变更 |
-| AI 改完代码，注释里留着真实路径和 token | 上线才发现 | `ops.privacy_scan` 命中即失败，挂在单测里 |
-
-一句话：**这些机制的价值不在于「让程序跑起来」，而在于「让错误没法安静地活着」。**
-
----
-
-## 架构
-
-```mermaid
-flowchart TB
-    subgraph 数据层
-        TDX["tdx/<br/>通达信协议 · 增量落盘 · 复权"]
-        Q["data/quote.py<br/>多源行情"]
-        R["data/resilience.py<br/>超时预算 · 源级熔断"]
-        LP["data/limit_pool.py<br/>涨跌停价"]
-    end
-
-    subgraph 引擎层
-        CAL["core/trading_calendar.py<br/>交易日历 · 冻结窗口"]
-        IND["core/indicators.py<br/>MA/EMA/MACD/RSI/ATR"]
-        MET["core/metrics.py<br/>CAGR · 夏普 · 卡玛 · 胜率"]
-        SA["core/strategy_api.py<br/>策略协议"]
-        M["core/matcher.py<br/>涨跌停 · 滑点 · 费用"]
-        L["core/ledger.py<br/>流水 + 汇总"]
-        SL["core/state_ledger.py<br/>状态账本"]
-        E["core/engine.py<br/>日频回测闭环"]
-        TL["core/ticklog.py<br/>审计日志"]
-    end
-
-    subgraph 运维层
-        HC["ops/health_check.py"]
-        RC["ops/reconcile.py"]
-        GD["ops/guard.py"]
-        DS["ops/check_doc_sync.py"]
-        PS["ops/privacy_scan.py"]
-    end
-
-    TDX --> Q
-    R --> Q
-    Q --> E
-    CAL --> E
-    MET --> E
-    SA --> E
-    E --> M --> L --> SL
-    E --> TL
-    L --> RC
-    Q --> HC
-    RC --> HC
-    PS --> DS
-```
-
-依赖是**单向**的：数据层不知道引擎存在，撮合器不知道账本存在，策略不知道撮合器存在。
-每一层都能单独 import、单独测试。
+项目抽离自运行在 1 GB 内存 ARM / Alpine 边缘设备上的自用模拟盘系统，只保留策略之外的通用工程层：多源行情容错、交易日历与变更冻结、涨跌停撮合、双账本对账、原子落盘与巡检门禁。
 
 ---
 
 ## 快速开始
 
 ```bash
-git clone <repo> && cd paper-bot-core
-python3 examples/run_demo_backtest.py     # 无需联网，无需安装任何依赖
+git clone https://github.com/forkikan/paper-bot-core.git
+cd paper-bot-core
+python3 examples/run_demo_backtest.py   # 离线可跑，无需安装依赖
 ```
 
-输出（真实运行结果，80 个交易日、随机种子固定）：
+Demo 使用固定随机种子跑 80 个交易日（`ma_cross` 示例策略），结束时自动校验三本账一致性：
 
 ```text
 回测区间  2025-01-02 → 2025-05-07（80 个交易日）
@@ -100,110 +29,109 @@ python3 examples/run_demo_backtest.py     # 无需联网，无需安装任何依
   结论：三本账（流水回放 / 汇总 / 引擎内存）全部一致 ✅
 ```
 
-跑测试与门禁：
+---
 
-```bash
-python3 -m unittest discover -s tests -t .     # 全绿才可提交
-python3 -m ops.privacy_scan --strict           # 脱敏：命中即失败
-python3 -m ops.check_doc_sync                  # README 模块清单 ↔ 磁盘
-python3 -m ops.health_check                    # 巡检（--online 才联网）
+## 架构概览
+
+```mermaid
+flowchart TB
+    subgraph 数据层
+        TDX["tdx/<br/>通达信协议 · 增量落盘 · 复权"]
+        Q["data/quote.py<br/>多源行情"]
+        R["data/resilience.py<br/>超时预算 · 熔断 · Fail-Closed"]
+        LP["data/limit_pool.py<br/>涨跌停价"]
+    end
+
+    subgraph 引擎层
+        CAL["core/trading_calendar.py<br/>交易日历 · 变更冻结"]
+        SA["core/strategy_api.py<br/>策略协议"]
+        E["core/engine.py<br/>日频回测闭环"]
+        M["core/matcher.py<br/>涨跌停 · 滑点 · 费用"]
+        L["core/ledger.py<br/>流水 + 汇总账本"]
+        SL["core/state_ledger.py<br/>状态账本"]
+        TL["core/ticklog.py<br/>审计日志"]
+        AIO["core/atomic_io.py<br/>原子写盘"]
+    end
+
+    subgraph 运维与门禁
+        HC["ops/health_check.py"]
+        RC["ops/reconcile.py"]
+        GD["ops/guard.py"]
+        DS["ops/check_doc_sync.py"]
+        PS["ops/privacy_scan.py"]
+    end
+
+    TDX --> Q
+    R --> Q
+    Q --> E
+    CAL --> E
+    SA --> E
+    E --> M --> L --> SL
+    E --> TL
+    L --> RC
+    Q --> HC
+    RC --> HC
 ```
 
+各层保持单向依赖：数据层不感知引擎，撮合器不感知账本，策略不感知撮合器，可单独 import 与测试。
+
 ---
 
-## 零依赖与边缘部署
+## 核心设计取舍
 
-全仓库只用 Python 3.10+ 标准库：`sqlite3` `urllib` `socket` `struct` `json` `threading`。
-没有 `numpy` / `pandas` / `requests`。
+### 1. 零依赖与低配边缘运行
 
-这不是洁癖，是部署约束：目标环境是 1 GB 内存的 ARM 路由器、Alpine/musl 容器、以及
-「装不上 wheel」的内网机器。
+目标运行环境为 `aarch64 + Alpine/musl + 1 GB 内存` 及无法安装二进制 wheel 的受限主机，因此放弃 `numpy` / `pandas` / `requests`，仅使用 Python 3.10+ 标准库（`sqlite3`、`urllib`、`socket`、`struct`、`json`、`threading`）。
 
-| 维度 | 本项目的取舍 |
+| 维度 | 做法 |
 | --- | --- |
-| 依赖 | 标准库 only，`git clone` 即可运行 |
-| 内存 | 无全量加载：日线按标的流式写入 SQLite，回测按代码逐只读 |
-| 落盘 | WAL 模式，每笔成交一个事务——被杀最多丢「正在写的那一笔」 |
-| 网络 | 所有联网路径都有 timeout 和预算，默认路径完全离线 |
+| 内存控制 | 日线按标的流式写入 SQLite，回测按代码逐只读取，避免全量载入内存 |
+| 落盘语义 | SQLite WAL 模式 + 每笔成交单事务；缓存与状态文件走 `core/atomic_io.py`（同目录临时文件 → `fsync` → `os.replace`） |
+| 网络边界 | 默认路径完全离线；联网路径统一受超时预算约束 |
 
-已验证：在 `aarch64 + Alpine/musl + 1 GB 内存` 的设备上跑通日频同步与回测。
+### 2. 多源行情容错与 Fail-Closed
 
----
+朴素的顺序重试（每源独立 timeout）在多源同时挂起时会把单次取价拉长到十几秒，且下次调用仍会重复撞向失效源。`data/resilience.py` 用三层机制收口：
 
-## SRE 视角的四个设计
-
-### 1. 超时预算：整链有总预算，而不是每跳各等各的
-
-多源容灾的朴素写法是 `for src in sources: try(src, timeout=6)`。三个源全部挂起时，
-一次取价要 18 秒——分钟级的盘中窗口直接被打穿，而且下一次调用仍然从头再撞一遍。
+- **`ChainBudget`**：整条调用链共享总超时预算，每跳取 `min(cap, remaining)`，预算耗尽即止损返回；
+- **`SourceCircuit`**：源级短冷却（普通超时 5s、命中限流/挑战页 20s，成功即清零），故意采用短 TTL 以免上游恢复后被长期绕开；
+- **`FailClosedGate`**：按单轮批量取数的 `(ok, failed)` 判定是否熔断——零样本或失败率达标时直接中止决策，防止基于残缺行情继续下单。
 
 ```python
 budget = ChainBudget(10.0)
 for src in circuit.order(["tdx", "tencent", "sina"]):
-    tmo = budget.slice(cap=6.0)          # min(cap, remaining)
+    tmo = budget.slice(cap=6.0)
     if tmo <= 0:
-        break                            # 预算耗尽：先返回已取到的，不再死等
+        break
 ```
 
-配套的 `SourceCircuit` 记「冷却截止时间」：普通超时冷却 5 秒，命中限流/挑战页冷却
-20 秒并立刻切下一源，成功一次即清零。**短 TTL 是刻意的**——永久封杀会在源恢复后
-仍然绕开它，反而降低可用性。
+### 3. 双账本与只读回放对账
 
-### 2. 双账本：流水是唯一真相，汇总是可重建的缓存
+`trades` 为 append-only 成交流水（唯一真相源），`accounts.cash` / `positions.shares` 为查询汇总。汇总写入异常或手工改库会导致净值静默偏移，且运行期不报错。
 
-`trades` 是 append-only 的流水，永不修改；`accounts.cash` / `positions.shares` 是为
-查询而维护的汇总。汇总只在 `apply_trade` 里更新，一旦某次写入异常或有人手工改库，
-两者就分叉了——此后所有净值、回撤、收益都建立在错误基数上，**而且不会报错**。
-
-所以 `ops/reconcile.py` 从 `initial_cash` 出发把流水重放一遍，与汇总逐项比：
+`ops/reconcile.py` 从 `initial_cash` 只读重放全部流水并与汇总逐项核对，发现分叉即退出码 `1`：
 
 ```bash
-python3 -m ops.reconcile --db runtime/paper.db            # 退出码 0/1
-python3 -m ops.reconcile --db runtime/paper.db --json     # 机器可读
+python3 -m ops.reconcile --db runtime/paper.db          # 退出码 0 / 1
+python3 -m ops.reconcile --db runtime/paper.db --json   # JSON 输出
 ```
 
-引擎另外维护一份**内存账**（`mirror`），与 SQLite 账本相互独立地从成交结果累计。
-回测结束时三本账（流水回放 / 汇总 / 引擎内存）必须一致——这是 Demo 与单测都在断言的事。
+回测引擎另维护独立内存账（`mirror`），结束时与流水回放、汇总表三方比对。
 
-### 3. 交易日历：失效是静默的
+### 4. 交易日历防静默过期与变更冻结
 
-静态假日表只写到某一年。跨年后它不报错、不抛异常，只是把新年份的每一天都当作
-「工作日 = 交易日」——听起来勉强能用，直到春节。所以：
+静态假日表跨年后不会报错，只会静默把新年节假日判为普通工作日。处理方式：
 
-* `is_trading_day(day, allow_probe=False)` 纯静态判定，不发网络；
-* 盘中用 09:33 之后的行情探针自证（此时接口才会刷出「今日」的日期）；
-* `ops/health_check` 额外报「静态表覆盖年份」和 override 文件年龄；进入最后覆盖年的
-  12 月（距年底不足 30 天）会提前 `warn`，催你补次年公告，而不是元旦当天才 `fail`。
-
-官方次年休市公告发布后，**零改代码**即可覆盖：在 `config.DATA_DIR`（默认 `runtime/`）放一份
-`cn_holidays.json`：
-
-```json
-{
-  "holidays": ["2027-01-01", "2027-02-08", "2027-02-12"],
-  "extra_open": ["2027-02-07"]
-}
-```
-
-* `holidays`：追加到静态表之上的休市日；
-* `extra_open`：调休工作日，优先级高于周末与静态假日（上例把周六 02-07 改成交易日）；
-* 日期接受 `YYYY-MM-DD` / `YYYYMMDD` 等写法；文件损坏或字段缺失时安全退化为静态表，不会抛异常。
-
-### 4. 变更冻结窗口
-
-```bash
-python3 -m core.trading_calendar --freeze    # 退出码 3 = 冻结中
-```
-
-交易日 09:15–15:05 内不改任何影响撮合 / 账本 / 回放的代码与配置。理由不是流程洁癖：
-盘中进程随时可能加载到半新半旧的代码，而回放引擎一旦参数变了，上午产出的意图就会
-和已入账的对不上。**代价不对称**——多冻一会儿无害，盘中误改可能留下撤不回来的账。
+- `is_trading_day(day, allow_probe=False)` 默认纯静态无网络；盘中 09:33 后可通过行情探针自证当日是否开市；
+- `ops/health_check` 校验静态表覆盖年份，并在进入最后覆盖年的 12 月（距年底不足 30 天）提前告警；
+- 次年休市公告发布后，可在 `runtime/cn_holidays.json` 放置覆盖表（支持 `holidays` 与 `extra_open` 字段），无需改代码，文件损坏时安全退化回静态表；
+- 交易日 `09:15–15:05` 处于变更冻结窗（`python3 -m core.trading_calendar --freeze` 返回码 `3`），避免盘中改配置导致当日回放与已入账记录不一致。
 
 ---
 
-## 插件化策略
+## 策略接口
 
-策略只需要三个成员（继承 `Strategy` 或鸭子类型都行）：
+策略实现 `name`、`universe()`、`on_day(ctx)` 即可接入引擎（参考 `examples/ma_cross_strategy.py`）：
 
 ```python
 from core.strategy_api import DayContext, OrderIntent, Strategy
@@ -220,36 +148,23 @@ class MyStrategy(Strategy):
         return []
 ```
 
-三条约定，都是为了让「回测好看、实盘错位」这类问题不可能发生：
-
-1. **策略不记自己的持仓**。要看持仓读 `ctx.account["positions"]`，那是账本的真相。
-2. **策略不判断能不能成交**。涨跌停、流动性、单票 30% 上限、5% 现金底线全在
-   `core.matcher` 里；被拒是常态，引擎把原因记进 `rejected`，不抛异常。
-3. **策略容忍缺键**。停牌当日该代码不在 `ctx.bars` / `ctx.prices` 里。
-
-时序上防未来函数：T 日收盘后策略看到截至 T 日的日线并产出意图，**T+1 开盘**按开盘价
-加减滑点撮合。用信号那根 bar 的收盘价成交，等于「看着结果下单」，回测会系统性偏乐观。
-
-参考实现：`examples/ma_cross_strategy.py`（40 行，含注释）。
+接口约定：
+1. **无自持状态**：持仓与现金统一从 `ctx.account` 读取，以账本为准；
+2. **撮合与风控后置**：涨跌停、单票 30% 上限、5% 现金底线由 `core.matcher` 统一裁决，拒单记录进 `rejected`；
+3. **防未来函数**：T 日收盘后生成意图，T+1 开盘价加减滑点撮合；停牌当日允许 `ctx.bars` 缺键。
 
 ---
 
-## AI 协同治理
+## 测试、巡检与门禁
 
-这个仓库的另一半目的是回答一个问题：**当代码主要由 AI 写时，怎么保证它还是可靠的？**
+```bash
+python3 -m unittest discover -s tests -t .   # 单元测试与端到端回测校验
+python3 -m ops.privacy_scan --strict         # 敏感路径 / 凭据扫描（命中即失败）
+python3 -m ops.check_doc_sync                # README 模块清单与磁盘文件一致性检查
+python3 -m ops.health_check                  # 离线健康巡检（加 --online 才联网）
+```
 
-答案不是「让 AI 更小心」，而是**把不变量变成会让测试变红的断言**：
-
-* `AGENTS.md` 定义协作规范：红线、单测门禁、Feature Flag、文档同步、回滚策略；
-* `ops/privacy_scan.py` 让「注释里漏了真实路径/token」变成一次失败的测试；
-* `ops/check_doc_sync.py` 让文档漂移变成一次失败的检查；
-* `ops/reconcile.py` 让账本分叉在巡检里暴露；
-* 完整单测覆盖撮合口径、账本事务、协议契约、交易日历、跨年预警与 Demo 端到端
-  （用例数随版本增长，以 `python3 -m unittest discover -s tests -t .` 的输出为准）。
-
-门禁的设计原则：**宁可误报，不可漏报**；误报的成本是看一眼，漏报的成本是上线后
-才发现。豁免需要在行尾写明理由（`# privacy-ok: ...`），且豁免项会被单独列出、
-必须被人看到。
+本仓库代码采用 AI 协同开发，架构边界、故障模型与验收标准由人工定义，协作红线与提交约束写在 [AGENTS.md](AGENTS.md)，并通过上述单测、脱敏扫描与文档同步检查强制校验。
 
 ---
 
@@ -276,56 +191,21 @@ class MyStrategy(Strategy):
 - `tdx/sync.py`
 <!-- MODULES:END -->
 
-`core/metrics.py` 的五个绩效函数（年化收益、夏普、卡玛、胜率、盈亏比）在样本不足时返回 `None`
-而非 0；`BacktestResult` 以只读属性暴露它们，并可用 `to_dict()` / `export_json(path)` 导出报告。
-
-`core/atomic_io.py` 提供 `atomic_write_bytes` / `atomic_write_text` / `atomic_write_json`：
-同目录临时文件 → `fsync` → `os.replace`，任一步失败清理 `.tmp` 且保留旧文件；交易日历探针
-缓存、进程守护计数与除权缓存均通过它落盘。
-
-`notify/kook.py` 是可选的通知出口（默认 dry-run），`ops/` 是运维与门禁工具，
-`examples/` 是 Demo，`tests/` 是单测。
+其余目录：`ops/` 为巡检、对账、守护与门禁脚本，`notify/kook.py` 为可选通知出口（默认 dry-run），`examples/` 为运行示例，`tests/` 为测试套件。
 
 ---
 
-## 配置
+## 配置与边界
 
-克隆后**无需任何配置**即可跑 Demo：`config.py` 自带可用默认值（数据目录指向
-`runtime/`，通知默认 dry-run）。
+克隆后无需配置即可运行 Demo。定制优先级从低到高：`config.py` 默认值 → 环境变量 / `.env` → `config.local.py`（已加入 `.gitignore`，仅接受全大写常量；完整键位见 `config.example.py`）。
 
-需要定制时，优先创建 `config.local.py`（已在 `.gitignore` 里），而不是改 `config.py`：
-
-```python
-# config.local.py —— 用 Python 赋值覆盖任意键
-DATA_DIR = Path("/mnt/data/paper")
-MAX_SINGLE_WEIGHT = 0.25
-PROCESS_PATTERNS = [("run_bot.py", "行情守护")]
-```
-
-只接受全大写常量；改 `config.py` 本身会让 `git status` 变脏，也会在升级时制造冲突。
-`config.example.py` 是与 `config.py` 同内容的只读模板，方便一眼看全所有可调项。
-
-三层定制，优先级从低到高：`config.py` 默认值 → 环境变量 / `.env` → `config.local.py`。
-所有凭据只从环境变量读，仓库里不落真实值。
-
-主要环境变量：
-
-| 变量 | 作用 | 默认 |
+| 环境变量 | 作用 | 默认值 |
 | --- | --- | --- |
-| `PBC_DATA_DIR` | 运行时目录（账本、行情缓存、日志） | `<repo>/runtime` |
-| `PBC_DRY_RUN` | 通知与下单类动作的干跑开关 | `true` |
-| `KOOK_BOT_TOKEN` / `KOOK_CHANNEL_ID` | 可选通知出口 | 空（即 dry-run） |
+| `PBC_DATA_DIR` | 运行时数据目录（账本、缓存、日志） | `<repo>/runtime` |
+| `PBC_DRY_RUN` | 通知与执行类动作干跑开关 | `true` |
+| `KOOK_BOT_TOKEN` / `KOOK_CHANNEL_ID` | 可选通知出口凭据 | 空（dry-run） |
 
----
-
-## 边界
-
-明确不做什么，避免误用：
-
-* **不接实盘交易接口**。撮合是模拟的，成交价由盘口 + 滑点模型推定。
-* **不含任何具体策略**。Demo 的双均线只为验证接口，不构成任何收益预期。
-* **不做分钟级高频**。日历、撮合、账本都按日频设计；分钟级需要另做时钟与幂等。
-* **不保证历史数据准确**。行情来自公开接口，除权与停牌处理有边界情况未覆盖。
+**明确边界**：不接实盘交易接口；不包含实际盈利策略；仅面向日频场景（不做分钟级高频）；公开行情源不保证历史除权与停牌数据的绝对完整。
 
 ---
 
