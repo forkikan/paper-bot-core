@@ -1,0 +1,41 @@
+name: CI
+
+# 四条固定验收命令，零 pip install：全仓只用 Python 标准库。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false   # 三个版本都跑完，便于一眼看出是版本相关还是普遍失败
+      matrix:
+        # 必须加引号：YAML 会把裸 3.10 解析成浮点数 3.1
+        python-version: ["3.10", "3.12", "3.13"]
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 1/4 全量单测
+        run: python3 -m unittest discover -s tests -t .
+
+      - name: 2/4 隐私扫描
+        run: python3 -m ops.privacy_scan --strict
+
+      - name: 3/4 文档同步检查
+        run: python3 -m ops.check_doc_sync
+
+      - name: 4/4 示例回测
+        run: python3 examples/run_demo_backtest.py

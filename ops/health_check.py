@@ -30,6 +30,7 @@ import shutil
 import sqlite3
 import sys
 import time
+from datetime import date
 from pathlib import Path
 
 import config
@@ -53,6 +54,15 @@ def _human_size(n: float) -> str:
             return f"{n:.1f}{unit}"
         n /= 1024
     return f"{n:.1f}TB"
+
+
+def _days_to_year_end(today8: str, year: int) -> int | None:
+    """`YYYYMMDD` 距 `year-12-31` 的天数；日期非法返回 None（交给上层跳过预警）。"""
+    try:
+        today = date(int(today8[0:4]), int(today8[4:6]), int(today8[6:8]))
+    except (ValueError, IndexError, TypeError):
+        return None
+    return (date(year, 12, 31) - today).days
 
 
 # ---------------------------------------------------------------- ① 存储
@@ -169,6 +179,9 @@ def check_calendar() -> dict:
     日历的失效是**静默**的：静态假日表只写到某一年，跨年后既不报错也不抛异常，
     只是把新年份的每一天都按「工作日 = 交易日」处理——听起来还行，直到春节。
     所以这里除了「今天是不是交易日」，还要看覆盖年份和 override 的年龄。
+
+    覆盖年份三档：已过期 → `fail`；最后覆盖年正是今年且距年底不足 30 天 →
+    `warn`（提前催补次年公告，而不是元旦当天才炸）；其余 → 不升级。
     """
     try:
         from core import trading_calendar as cal
@@ -183,10 +196,20 @@ def check_calendar() -> dict:
         # 静态表覆盖年份（读模块内部表只为展示；取不到就跳过，不影响结论）
         years = sorted({str(k)[:4] for k in getattr(cal, "_HOLIDAY", {}) if str(k).isdigit()})
         if years:
-            lines.append(f"静态假日表覆盖 {years[0]}–{years[-1]}")
-            if years[-1] < today[:4]:
+            last_year = years[-1]
+            lines.append(f"静态假日表覆盖 {years[0]}–{last_year}")
+            if last_year < today[:4]:
                 level = _worst(level, "fail")
                 lines.append("静态表未覆盖今年，跨年数据必须补")
+            elif last_year == today[:4] and last_year.isdigit():
+                # 最后覆盖年正是今年：年底前 30 天提前 warn，别等元旦当天才 fail。
+                days_left = _days_to_year_end(today, int(last_year))
+                if days_left is not None and 0 <= days_left < 30:
+                    level = _worst(level, "warn")
+                    lines.append(
+                        f"静态表覆盖到 {last_year} 年底，仅剩 {days_left} 天；"
+                        "请用 cn_holidays.json 提前补次年休市安排（无需改代码）"
+                    )
 
         ov = cal.override_path()
         if ov.is_file():

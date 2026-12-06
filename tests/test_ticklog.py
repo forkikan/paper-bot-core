@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -64,8 +66,17 @@ class TestTickLog(unittest.TestCase):
         self.assertEqual(self._lines(), [])
 
     def test_never_raises_when_the_disk_is_gone(self) -> None:
-        config.TICKS_DIR = Path("/proc/definitely/not/writable")
-        self.assertFalse(ticklog.record("2026-11-30", "2026-11-30 10:00:03", {"300413": _q()}))
+        # 临时目录内的普通文件挡住路径：mkdir 必然 NotADirectoryError。
+        # 比 chmod 只读更可靠（root 下 chmod 可被绕过），也不依赖 /proc。
+        blocker = Path(self._tmp.name) / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        config.TICKS_DIR = blocker / "ticks"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            written = ticklog.record("2026-11-30", "2026-11-30 10:00:03", {"300413": _q()})
+        self.assertFalse(written)
+        # 吞异常但留一行提示——正是 ticklog.py 顶部承诺的契约，故断言而非静默吞掉。
+        self.assertIn("[paper-bot-core] ticklog skip:", out.getvalue())
 
     def test_prune_drops_only_old_files(self) -> None:
         for day in ("2026-06-01", "2026-07-01", "2026-11-30"):
