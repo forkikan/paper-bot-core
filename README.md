@@ -42,6 +42,7 @@ flowchart TB
     subgraph 引擎层
         CAL["core/trading_calendar.py<br/>交易日历 · 冻结窗口"]
         IND["core/indicators.py<br/>MA/EMA/MACD/RSI/ATR"]
+        MET["core/metrics.py<br/>CAGR · 夏普 · 卡玛 · 胜率"]
         SA["core/strategy_api.py<br/>策略协议"]
         M["core/matcher.py<br/>涨跌停 · 滑点 · 费用"]
         L["core/ledger.py<br/>流水 + 汇总"]
@@ -62,6 +63,7 @@ flowchart TB
     R --> Q
     Q --> E
     CAL --> E
+    MET --> E
     SA --> E
     E --> M --> L --> SL
     E --> TL
@@ -170,7 +172,22 @@ python3 -m ops.reconcile --db runtime/paper.db --json     # 机器可读
 
 * `is_trading_day(day, allow_probe=False)` 纯静态判定，不发网络；
 * 盘中用 09:33 之后的行情探针自证（此时接口才会刷出「今日」的日期）；
-* `ops/health_check` 额外报「静态表覆盖年份」和 override 文件年龄。
+* `ops/health_check` 额外报「静态表覆盖年份」和 override 文件年龄；进入最后覆盖年的
+  12 月（距年底不足 30 天）会提前 `warn`，催你补次年公告，而不是元旦当天才 `fail`。
+
+官方次年休市公告发布后，**零改代码**即可覆盖：在 `config.DATA_DIR`（默认 `runtime/`）放一份
+`cn_holidays.json`：
+
+```json
+{
+  "holidays": ["2027-01-01", "2027-02-08", "2027-02-12"],
+  "extra_open": ["2027-02-07"]
+}
+```
+
+* `holidays`：追加到静态表之上的休市日；
+* `extra_open`：调休工作日，优先级高于周末与静态假日（上例把周六 02-07 改成交易日）；
+* 日期接受 `YYYY-MM-DD` / `YYYYMMDD` 等写法；文件损坏或字段缺失时安全退化为静态表，不会抛异常。
 
 ### 4. 变更冻结窗口
 
@@ -227,7 +244,8 @@ class MyStrategy(Strategy):
 * `ops/privacy_scan.py` 让「注释里漏了真实路径/token」变成一次失败的测试；
 * `ops/check_doc_sync.py` 让文档漂移变成一次失败的检查；
 * `ops/reconcile.py` 让账本分叉在巡检里暴露；
-* 65 个单测覆盖撮合口径、账本事务、协议契约、Demo 端到端。
+* 完整单测覆盖撮合口径、账本事务、协议契约、交易日历、跨年预警与 Demo 端到端
+  （用例数随版本增长，以 `python3 -m unittest discover -s tests -t .` 的输出为准）。
 
 门禁的设计原则：**宁可误报，不可漏报**；误报的成本是看一眼，漏报的成本是上线后
 才发现。豁免需要在行尾写明理由（`# privacy-ok: ...`），且豁免项会被单独列出、
@@ -242,6 +260,7 @@ class MyStrategy(Strategy):
 - `core/indicators.py`
 - `core/ledger.py`
 - `core/matcher.py`
+- `core/metrics.py`
 - `core/state_ledger.py`
 - `core/strategy_api.py`
 - `core/ticklog.py`
@@ -255,6 +274,9 @@ class MyStrategy(Strategy):
 - `tdx/store.py`
 - `tdx/sync.py`
 <!-- MODULES:END -->
+
+`core/metrics.py` 的五个绩效函数（年化收益、夏普、卡玛、胜率、盈亏比）在样本不足时返回 `None`
+而非 0；`BacktestResult` 以只读属性暴露它们，并可用 `to_dict()` / `export_json(path)` 导出报告。
 
 `notify/kook.py` 是可选的通知出口（默认 dry-run），`ops/` 是运维与门禁工具，
 `examples/` 是 Demo，`tests/` 是单测。

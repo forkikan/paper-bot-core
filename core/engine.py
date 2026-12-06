@@ -23,11 +23,20 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.indicators import max_drawdown
 from core.ledger import ACCOUNT_MAIN, Ledger
+from core.metrics import (
+    TRADING_DAYS_PER_YEAR,
+    annualized_return as _cagr,
+    calmar_ratio as _calmar,
+    profit_factor as _profit_factor,
+    sharpe_ratio as _sharpe,
+    win_rate as _win_rate,
+)
 from core.matcher import OrderRequest, match_order
 from core.strategy_api import DayContext, OrderIntent, StrategyProtocol
 from core.trading_calendar import is_trading_day
@@ -121,6 +130,80 @@ class BacktestResult:
     @property
     def realized_pnl(self) -> float:
         return round(sum(f["realized_pnl"] for f in self.fills), 2)
+
+    @property
+    def daily_returns(self) -> list[float]:
+        """相邻两日净值算简单收益；首个净值无前值，跳过。"""
+        out: list[float] = []
+        prev: float | None = None
+        for point in self.nav:
+            equity = float(point["equity"])
+            if prev is not None and prev > 0:
+                out.append(equity / prev - 1.0)
+            prev = equity
+        return out
+
+    @property
+    def annualized_return(self) -> float | None:
+        """年化收益：回测交易日数折算成年数（252 交易日 / 年）。"""
+        return _cagr(self.initial_equity, self.final_equity, self.trading_days / TRADING_DAYS_PER_YEAR)
+
+    @property
+    def sharpe_ratio(self) -> float | None:
+        return _sharpe(self.daily_returns)
+
+    @property
+    def calmar_ratio(self) -> float | None:
+        return _calmar(self.annualized_return, self.max_drawdown)
+
+    @property
+    def win_rate(self) -> float | None:
+        return _win_rate([
+            f["realized_pnl"] for f in self.fills
+            if str(f.get("side", "")).upper() == "SELL"
+        ])
+
+    @property
+    def profit_factor(self) -> float | None:
+        return _profit_factor([
+            f["realized_pnl"] for f in self.fills
+            if str(f.get("side", "")).upper() == "SELL"
+        ])
+
+    def to_dict(self) -> dict:
+        """快照成可 JSON 序列化的字典；旧字段全保留，新指标附加在后。
+
+        列表 / 字典一律复制，调用方改动返回值不会污染结果对象。
+        """
+        return {
+            "account_id": self.account_id,
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "trading_days": self.trading_days,
+            "initial_equity": self.initial_equity,
+            "final_equity": self.final_equity,
+            "total_return": self.total_return,
+            "max_drawdown": self.max_drawdown,
+            "total_cost": self.total_cost,
+            "realized_pnl": self.realized_pnl,
+            "annualized_return": self.annualized_return,
+            "sharpe_ratio": self.sharpe_ratio,
+            "calmar_ratio": self.calmar_ratio,
+            "win_rate": self.win_rate,
+            "profit_factor": self.profit_factor,
+            "fills": [dict(f) for f in self.fills],
+            "rejected": [dict(r) for r in self.rejected],
+            "nav": [dict(n) for n in self.nav],
+            "mirror": dict(self.mirror),
+            "non_trading_dates": list(self.non_trading_dates),
+        }
+
+    def export_json(self, path: Path | str) -> Path:
+        """导出 JSON 报告（自动建父目录），返回实际写入路径。"""
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        return dest
 
 
 def _validate(intent: object) -> str:
