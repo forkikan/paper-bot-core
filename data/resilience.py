@@ -10,25 +10,34 @@
 * 有些 HTTP 行情接口遇到反爬挑战页会退避 `time.sleep(30) × 2`，一批并发线程
   全卡在同一个挑战页上干睡一分钟，足够把分钟级的实盘窗口拖爆。
 
-两个部件：
+四个部件：
 
 * `SourceCircuit` —— 进程内内存态，按源名记「冷却截止时间」。普通超时/连接失败冷却
   5 秒（短 TTL，只是快速跳过**已知此刻**挂起的源，不永久封杀）；命中限流/挑战特征
   冷却 20 秒并立刻快切下一源；成功一次即清零。
 * `ChainBudget` —— 基于 `time.monotonic()` 的整链预算，按剩余时间动态分配每一跳的
   timeout（`min(source_cap, remaining)`），预算耗尽就止损返回已取结果，不再死等后续源。
+* `TokenBucket` —— 取数限速：按 qps 补充令牌，突发耗尽后可阻塞等待或快速失败；
+  `clock` / `sleep` 可注入，单测零真实等待。
+* `FailClosedGate` —— 一轮批量取数的 Fail-Closed 判定：零样本保守熔断，失败率达标
+  熔断；`enabled=False` 可一键旁路。
 
-两者都不碰任何业务判定：策略、闸门、仓位、撮合一律不受影响。
+四者都不碰任何业务判定：策略、闸门、仓位、撮合一律不受影响。
 """
 
 from __future__ import annotations
 
+import math
 import threading
 import time
+from dataclasses import dataclass
 
 __all__ = [
     "SourceCircuit",
     "ChainBudget",
+    "TokenBucket",
+    "FailClosedGate",
+    "FailClosedDecision",
     "SourceRateLimited",
     "is_rate_limited",
     "RATE_LIMIT_COOLDOWN",
@@ -189,6 +198,140 @@ class ChainBudget:
         if rem <= 0.0 or rem < floor:
             return 0.0
         return min(float(cap), rem)
+
+
+@dataclass(frozen=True)
+class FailClosedDecision:
+    """一轮取数的 Fail-Closed 判定结果（不可变，便于日志与测试直接断言）。
+
+    `reason` 取值：`disabled` / `no_samples` / `insufficient_samples` /
+    `failure_rate` / `ok`。
+    """
+
+    tripped: bool
+    failure_rate: float
+    reason: str
+
+
+class TokenBucket:
+    """标准令牌桶（线程安全，clock / sleep 可注入）。
+
+    * 初始满桶，允许一次突发消费；补充速率 `qps` 令牌/秒，上限 `capacity`。
+    * `burst=None` 时容量取 `max(1.0, qps)`：qps<1 也能取到单个令牌；显式指定
+      的 `burst` 必须 > 0。
+    * `try_acquire()` 永远不等待；`acquire(blocking=True)` 只睡「缺口 / qps」秒，
+      醒来在锁内重新判定，多等待者不会超发。
+    * 时钟倒退不补令牌（防止注入时钟跳变凭空造出额度）。
+    """
+
+    def __init__(
+        self,
+        qps: float,
+        burst: float | None = None,
+        *,
+        clock=time.monotonic,
+        sleep=time.sleep,
+    ) -> None:
+        rate = float(qps)
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError("qps must be a finite positive number")
+        capacity = max(1.0, rate) if burst is None else float(burst)
+        if not math.isfinite(capacity) or capacity <= 0:
+            raise ValueError("burst must be a finite positive number")
+        self.qps = rate
+        self.capacity = capacity
+        self._clock = clock
+        self._sleep = sleep
+        self._tokens = capacity
+        self._last = float(clock())
+        self._lock = threading.Lock()
+
+    def _validate(self, tokens: float) -> None:
+        want = float(tokens)
+        if not math.isfinite(want) or want <= 0:
+            raise ValueError("tokens must be a finite positive number")
+        if want > self.capacity:
+            raise ValueError("tokens exceeds bucket capacity")
+
+    def _refill_locked(self, now: float) -> None:
+        if now > self._last:
+            self._tokens = min(
+                self.capacity, self._tokens + (now - self._last) * self.qps
+            )
+            self._last = now
+
+    def try_acquire(self, tokens: float = 1.0) -> bool:
+        """非阻塞取令牌；不足立即返回 False，不调用 `sleep`。"""
+        self._validate(tokens)
+        with self._lock:
+            self._refill_locked(float(self._clock()))
+            if self._tokens >= tokens:
+                self._tokens -= tokens
+                return True
+            return False
+
+    def acquire(self, tokens: float = 1.0, blocking: bool = True) -> bool:
+        """取令牌；`blocking=False` 等价于 `try_acquire`。"""
+        self._validate(tokens)
+        while True:
+            with self._lock:
+                self._refill_locked(float(self._clock()))
+                if self._tokens >= tokens:
+                    self._tokens -= tokens
+                    return True
+                if not blocking:
+                    return False
+                wait = (tokens - self._tokens) / self.qps
+            # 睡在锁外：别的线程仍可取走令牌，醒来重新判定，不会超发。
+            self._sleep(wait)
+
+
+class FailClosedGate:
+    """按一轮批量取数的成败比决定是否 Fail-Closed（纯状态，不落盘）。
+
+    判定顺序（保守优先）：
+
+    1. `enabled=False` → 恒不熔断（`reason=disabled`）；
+    2. `ok + failed == 0` → 熔断（`no_samples`）：零行情不可做决策；
+    3. 样本数 < `min_samples` → 不熔断（`insufficient_samples`），不下结论；
+    4. `failed / (ok + failed) >= fail_ratio` → 熔断（`failure_rate`，含恰好等于）；
+    5. 否则放行（`ok`）。
+
+    `failure_rate` 始终按实际样本计算；零样本时记为 1.0（保守占位值）。
+    """
+
+    def __init__(
+        self,
+        fail_ratio: float = 0.5,
+        min_samples: int = 1,
+        enabled: bool = True,
+    ) -> None:
+        ratio = float(fail_ratio)
+        if not math.isfinite(ratio) or not (0 < ratio <= 1):
+            raise ValueError("fail_ratio must be in (0, 1]")
+        samples = int(min_samples)
+        if samples < 0:
+            raise ValueError("min_samples must be >= 0")
+        self.fail_ratio = ratio
+        self.min_samples = samples
+        self.enabled = bool(enabled)
+
+    def evaluate(self, ok: int, failed: int) -> FailClosedDecision:
+        successes = int(ok)
+        failures = int(failed)
+        if successes < 0 or failures < 0:
+            raise ValueError("ok / failed must be >= 0")
+        total = successes + failures
+        rate = 1.0 if total == 0 else failures / total
+        if not self.enabled:
+            return FailClosedDecision(False, rate, "disabled")
+        if total == 0:
+            return FailClosedDecision(True, rate, "no_samples")
+        if total < self.min_samples:
+            return FailClosedDecision(False, rate, "insufficient_samples")
+        if rate >= self.fail_ratio:
+            return FailClosedDecision(True, rate, "failure_rate")
+        return FailClosedDecision(False, rate, "ok")
 
 
 # 进程级共享实例：不同取数模块可各自持有自己的实例（源名集合不同），

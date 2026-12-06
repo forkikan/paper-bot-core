@@ -149,7 +149,7 @@ python3 examples/run_demo_backtest.py
   - 纯模块约定（`AGENTS.md` §2.4）：import 时不做 IO、不读环境变量。
 - **必测场景**：首次创建（含自动建父目录）、覆盖写原子性、写入中途抛错时保留旧文件且目录无残留 `.tmp`、非法 JSON 对象抛错前不污染旧文件。
 
-### [ ] S2：限速令牌桶与取数 Fail-Closed 熔断器
+### [x] S2：限速令牌桶与取数 Fail-Closed 熔断器
 
 - **改动文件**：`data/resilience.py`、`tests/test_data_resilience.py`
 - **范围**：在 `data/resilience.py` 中补充两个纯标准库容灾原语（支持注入 `clock` / `sleep` 便于零延迟确定性测试）：

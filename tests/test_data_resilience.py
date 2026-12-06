@@ -7,14 +7,18 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
+from dataclasses import FrozenInstanceError
 from unittest import mock
 
 from data import quote as q
 from data.resilience import (
     ChainBudget,
+    FailClosedGate,
     SourceCircuit,
     SourceRateLimited,
+    TokenBucket,
     is_rate_limited,
 )
 
@@ -239,6 +243,162 @@ class TestFetchQuotesFailover(unittest.TestCase):
         with mock.patch.object(q.urllib.request, "urlopen", return_value=_Resp(body)):
             with self.assertRaises(SourceRateLimited):
                 q._fetch_tencent_raw([(1, "600519")], timeout=2.0)
+
+
+class TestTokenBucket(unittest.TestCase):
+    """S2：令牌桶——注入 clock / sleep，零真实等待。"""
+
+    def setUp(self):
+        self.clk = _FakeClock(1000.0)
+        self.sleeps: list[float] = []
+
+        def _sleep(sec: float) -> None:
+            self.sleeps.append(sec)
+            self.clk.advance(sec)       # 假睡：直接把注入时钟推进
+
+        self.sleep = _sleep
+
+    def _bucket(self, qps: float = 1.0, burst: float | None = 1.0) -> TokenBucket:
+        return TokenBucket(qps=qps, burst=burst, clock=self.clk, sleep=self.sleep)
+
+    def test_burst_drains_then_refills_at_qps(self):
+        b = self._bucket(qps=2.0, burst=2.0)
+        self.assertTrue(b.try_acquire())
+        self.assertTrue(b.try_acquire())
+        self.assertFalse(b.try_acquire(), "突发耗尽后不该还能取")
+        self.clk.advance(0.5)
+        self.assertTrue(b.try_acquire(), "2 qps × 0.5s 应补 1 个令牌")
+        self.assertFalse(b.try_acquire())
+        self.clk.advance(1.0)
+        self.assertTrue(b.try_acquire())
+        self.assertTrue(b.try_acquire(), "补充不会超过 burst 上限")
+
+    def test_default_burst_allows_single_token(self):
+        # qps<1 时默认容量仍至少 1，否则单次 acquire 永远拿不到
+        b = self._bucket(qps=0.5, burst=None)
+        self.assertTrue(b.try_acquire())
+        self.assertFalse(b.try_acquire())
+
+    def test_non_blocking_failure_does_not_sleep(self):
+        b = self._bucket(qps=1.0, burst=1.0)
+        self.assertTrue(b.try_acquire())
+        self.assertFalse(b.acquire(blocking=False))
+        self.assertFalse(b.try_acquire())
+        self.assertEqual(self.sleeps, [])
+
+    def test_blocking_sleeps_exactly_deficit_over_qps(self):
+        b = self._bucket(qps=2.0, burst=1.0)
+        self.assertTrue(b.try_acquire())
+        self.assertTrue(b.acquire())
+        self.assertEqual(self.sleeps, [0.5])
+
+    def test_blocking_multi_token_request(self):
+        b = self._bucket(qps=4.0, burst=2.0)
+        self.assertTrue(b.acquire(tokens=2.0))
+        self.assertTrue(b.acquire(tokens=2.0))
+        self.assertAlmostEqual(self.sleeps[0], 0.5)
+
+    def test_invalid_parameters(self):
+        for qps in (0, -1.0):
+            with self.assertRaises(ValueError):
+                TokenBucket(qps=qps, clock=self.clk, sleep=self.sleep)
+        with self.assertRaises(ValueError):
+            self._bucket(qps=1.0, burst=0)
+        b = self._bucket()
+        with self.assertRaises(ValueError):
+            b.acquire(tokens=0)
+        with self.assertRaises(ValueError):
+            b.acquire(tokens=10.0)     # 超过容量，永远等不到
+
+    def test_clock_going_backwards_does_not_mint_tokens(self):
+        b = self._bucket(qps=1.0, burst=1.0)
+        self.assertTrue(b.try_acquire())
+        self.clk.advance(-10.0)
+        self.assertFalse(b.try_acquire())
+
+    def test_thread_safe_burst_limit(self):
+        """16 线程同时抢 5 个令牌：只能成功 5 次，绝不超发。"""
+        b = TokenBucket(qps=1.0, burst=5, clock=lambda: 1000.0, sleep=lambda _: None)
+        barrier = threading.Barrier(16)
+        results: list[bool] = []
+        results_lock = threading.Lock()
+
+        def worker() -> None:
+            barrier.wait()
+            got = b.try_acquire()
+            with results_lock:
+                results.append(got)
+
+        threads = [threading.Thread(target=worker) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 16)
+        self.assertEqual(sum(results), 5)
+
+
+class TestFailClosedGate(unittest.TestCase):
+    """S2：Fail-Closed 熔断——按一轮批量取数的成败比保守判定。"""
+
+    def test_failure_rate_equal_to_threshold_trips(self):
+        d = FailClosedGate(fail_ratio=0.5).evaluate(1, 1)
+        self.assertTrue(d.tripped)
+        self.assertAlmostEqual(d.failure_rate, 0.5)
+        self.assertEqual(d.reason, "failure_rate")
+
+    def test_below_threshold_does_not_trip(self):
+        d = FailClosedGate().evaluate(2, 1)
+        self.assertFalse(d.tripped)
+        self.assertAlmostEqual(d.failure_rate, 1 / 3)
+        self.assertEqual(d.reason, "ok")
+
+    def test_above_threshold_trips(self):
+        d = FailClosedGate().evaluate(1, 3)
+        self.assertTrue(d.tripped)
+        self.assertAlmostEqual(d.failure_rate, 0.75)
+
+    def test_all_failed_trips(self):
+        d = FailClosedGate().evaluate(0, 3)
+        self.assertTrue(d.tripped)
+        self.assertEqual(d.failure_rate, 1.0)
+
+    def test_zero_samples_trips_conservatively(self):
+        d = FailClosedGate().evaluate(0, 0)
+        self.assertTrue(d.tripped, "零行情不可做决策")
+        self.assertEqual(d.failure_rate, 1.0)
+        self.assertEqual(d.reason, "no_samples")
+
+    def test_min_samples_guard_but_zero_samples_still_trips(self):
+        g = FailClosedGate(min_samples=4)
+        d = g.evaluate(1, 1)
+        self.assertFalse(d.tripped, "样本不足时不下结论")
+        self.assertEqual(d.reason, "insufficient_samples")
+        self.assertTrue(g.evaluate(0, 0).tripped)
+
+    def test_disabled_never_trips(self):
+        g = FailClosedGate(enabled=False)
+        for ok, failed in ((0, 0), (0, 5), (1, 1)):
+            d = g.evaluate(ok, failed)
+            self.assertFalse(d.tripped)
+            self.assertEqual(d.reason, "disabled")
+
+    def test_decision_is_immutable(self):
+        d = FailClosedGate().evaluate(1, 1)
+        with self.assertRaises(FrozenInstanceError):
+            d.tripped = False
+
+    def test_invalid_parameters(self):
+        for ratio in (0, -0.1, 1.1):
+            with self.assertRaises(ValueError):
+                FailClosedGate(fail_ratio=ratio)
+        with self.assertRaises(ValueError):
+            FailClosedGate(min_samples=-1)
+        g = FailClosedGate()
+        with self.assertRaises(ValueError):
+            g.evaluate(-1, 0)
+        with self.assertRaises(ValueError):
+            g.evaluate(1, -1)
 
 
 if __name__ == "__main__":
