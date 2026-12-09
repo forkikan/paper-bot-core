@@ -10,11 +10,14 @@
 * 有些 HTTP 行情接口遇到反爬挑战页会退避 `time.sleep(30) × 2`，一批并发线程
   全卡在同一个挑战页上干睡一分钟，足够把分钟级的实盘窗口拖爆。
 
-四个部件：
+五个部件：
 
 * `SourceCircuit` —— 进程内内存态，按源名记「冷却截止时间」。普通超时/连接失败冷却
   5 秒（短 TTL，只是快速跳过**已知此刻**挂起的源，不永久封杀）；命中限流/挑战特征
   冷却 20 秒并立刻快切下一源；成功一次即清零。
+* `SharedCircuit` —— **落盘**的跨进程熔断：多个入口（定时任务 / 补跑脚本 / 运维命令）
+  共读一份状态，谁撞墙谁记账，别人就别再撞。按域名族聚合、单轮冷却、单日触发上限
+  停调、次日指定时刻自动解除。
 * `ChainBudget` —— 基于 `time.monotonic()` 的整链预算，按剩余时间动态分配每一跳的
   timeout（`min(source_cap, remaining)`），预算耗尽就止损返回已取结果，不再死等后续源。
 * `TokenBucket` —— 取数限速：按 qps 补充令牌，突发耗尽后可阻塞等待或快速失败；
@@ -22,18 +25,28 @@
 * `FailClosedGate` —— 一轮批量取数的 Fail-Closed 判定：零样本保守熔断，失败率达标
   熔断；`enabled=False` 可一键旁路。
 
-四者都不碰任何业务判定：策略、闸门、仓位、撮合一律不受影响。
+五者都不碰任何业务判定：策略、闸门、仓位、撮合一律不受影响。
 """
 
 from __future__ import annotations
 
+from datetime import datetime
+import json
 import math
+from pathlib import Path
+import re
+import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
+
+from core.atomic_io import atomic_write_json
 
 __all__ = [
     "SourceCircuit",
+    "SharedCircuit",
+    "family_of",
     "ChainBudget",
     "TokenBucket",
     "FailClosedGate",
@@ -42,6 +55,9 @@ __all__ = [
     "is_rate_limited",
     "RATE_LIMIT_COOLDOWN",
     "SHORT_COOLDOWN",
+    "SHARED_COOLDOWN",
+    "SHARED_DAY_STOP_TRIPS",
+    "SHARED_REOPEN_HHMM",
     "CIRCUIT",
 ]
 
@@ -49,6 +65,14 @@ __all__ = [
 # 永久封杀会在源恢复后仍然全程绕开，反而降低可用性。
 SHORT_COOLDOWN = 5.0
 RATE_LIMIT_COOLDOWN = 20.0
+
+# 跨进程共享熔断（SharedCircuit）默认参数：单轮冷却 60s、单日触发 2 次即当日停调、
+# 次日 09:00 自动解除、域名族取最后两段（`a.b.example.com` → `example.com`）。
+SHARED_COOLDOWN = 60.0
+SHARED_DAY_STOP_TRIPS = 2
+SHARED_REOPEN_HHMM = "09:00"
+SHARED_FAMILY_DEPTH = 2
+SHARED_STATE_NAME = "shared_circuit.json"
 
 # 限流 / 反爬挑战特征。命中任一条即判定「不是网络慢，是被拒了」，立刻快切下一源。
 # 全部小写：匹配时 body / 异常消息统一 `lower()` 后再比，避免大小写把特征漏掉
@@ -163,6 +187,234 @@ class SourceCircuit:
         """下一个该试的源：优先未冷却的；全冷却时返回最早到期的那个（兜底）。"""
         ordered = self.order(sources)
         return ordered[0] if ordered else None
+
+
+def _hhmm_minutes(hhmm: str) -> int:
+    """'09:00' / '0900' → 540（当日分钟数）。格式不对抛 ValueError。"""
+    s = str(hhmm).strip().replace(":", "")
+    if len(s) != 4 or not s.isdigit():
+        raise ValueError(f"hhmm 必须是 4 位 HHMM：{hhmm!r}")
+    h, m = int(s[:2]), int(s[2:])
+    if h > 23 or m > 59:
+        raise ValueError(f"hhmm 超出范围：{hhmm!r}")
+    return h * 60 + m
+
+
+def family_of(key: str, depth: int = SHARED_FAMILY_DEPTH) -> str:
+    """把 URL / host / 资源键归一成「域名族」，默认取最后两段。
+
+    `a.b.example.com` → `example.com`；`example.com` → `example.com`；
+    纯 IP 与不带点的资源键（如 `tdx`）原样返回。
+
+    目的是让「换个主机名重试」绕不开同一份熔断状态：同一出口的多个子域共享
+    冷却与当日计数，而不是每个子域各记一份、各撞一次墙。
+    """
+    s = str(key or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = urllib.parse.urlparse(s).hostname or ""
+    else:
+        s = s.split("/", 1)[0]
+        if s.count(":") == 1:          # host:port
+            s = s.split(":", 1)[0]
+    s = s.strip().strip(".")
+    if not s:
+        return ""
+    if re.fullmatch(r"[0-9.]+", s) or ":" in s:      # IPv4 / IPv6 原样
+        return s
+    parts = [p for p in s.split(".") if p]
+    if len(parts) <= depth:
+        return ".".join(parts)
+    return ".".join(parts[-depth:])
+
+
+class SharedCircuit:
+    """跨进程共享熔断：状态落盘，多个入口共读共写（纯标准库、时钟可注入）。
+
+    与 `SourceCircuit` 的分工：
+
+    * `SourceCircuit` 是**进程内内存态**，管「本进程这一轮别重复撞同一堵墙」，零 IO；
+    * `SharedCircuit` 是**落盘共享态**，管「另一个进程刚撞过这堵墙，我这个进程也别去撞」。
+      典型场景：定时任务、补跑脚本、运维命令三个入口同时取同一出口的数据——内存态
+      各看各的，一个入口刚失败，另一个立刻又撞一次，出口侧看到的是成倍的无效请求。
+
+    语义（一律保守优先）：
+
+    * **按域名族聚合**：同一出口的多个子域共享一份状态（见 `family_of`），换子域绕不开；
+    * **单轮冷却**：一次失败即冷却 `cooldown` 秒（默认 60s），期间所有进程都不再调；
+    * **单日上限**：当日触发 >= `day_stop_trips` 次（默认 2）即当日停调，不再自动恢复；
+    * **次日解除**：跨日后到 `reopen_hhmm`（默认 09:00）自动清零；在此之前沿用昨日状态，
+      避免凌晨的定时任务在出口还没恢复时又去撞；
+    * **成功即清零**：该族成功一次就删记录，立刻回到首选位。
+
+    状态文件结构（`<DATA_DIR>/state/shared_circuit.json`）::
+
+        {"families": {"example.com": {"date": "2026-12-09", "trips": 1,
+                                      "until": 1796... , "reason": "...",
+                                      "updated": "2026-12-09T18:30:00"}}}
+
+    已知取舍：读-改-写不是事务，两个进程**同时** `record_failure` 时可能丢一次计数
+    （写入本身是原子的，不会读到半截文件）。熔断偏保守是「少保护一次」，不是「多拦一次」，
+    这个方向的误差可接受，故不为此引入跨进程锁。状态文件缺失 / 损坏一律按「未熔断」处理：
+    宁可多试一次，也不要因为一个坏文件把取数通道整体关死。
+    """
+
+    def __init__(
+        self,
+        state_path: Path | str | None = None,
+        *,
+        cooldown: float = SHARED_COOLDOWN,
+        day_stop_trips: int = SHARED_DAY_STOP_TRIPS,
+        reopen_hhmm: str = SHARED_REOPEN_HHMM,
+        family_depth: int = SHARED_FAMILY_DEPTH,
+        clock=time.time,
+    ) -> None:
+        cd = float(cooldown)
+        if not math.isfinite(cd) or cd <= 0:
+            raise ValueError("cooldown must be a finite positive number")
+        trips = int(day_stop_trips)
+        if trips < 1:
+            raise ValueError("day_stop_trips must be >= 1")
+        depth = int(family_depth)
+        if depth < 1:
+            raise ValueError("family_depth must be >= 1")
+        self.cooldown = cd
+        self.day_stop_trips = trips
+        self.reopen_hhmm = str(reopen_hhmm)
+        self._reopen_min = _hhmm_minutes(self.reopen_hhmm)
+        self.family_depth = depth
+        self._clock = clock
+        # 默认路径延迟到实例化时解析：本模块 import 时不做 IO、不读环境变量，
+        # 所以 `import config`（它会读 .env）放在这里而不是文件顶部。
+        if state_path is not None:
+            self.path = Path(state_path)
+        else:
+            import config
+
+            self.path = Path(config.DATA_DIR) / "state" / SHARED_STATE_NAME
+
+    # -- 状态读写 ------------------------------------------------------
+    def _load(self) -> dict:
+        """读整份状态；缺失 / 损坏 / 结构不对一律当空（宁可多试一次）。"""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        fams = raw.get("families") if isinstance(raw, dict) else None
+        return fams if isinstance(fams, dict) else {}
+
+    def _save(self, families: dict) -> None:
+        """原子落盘。写不进去只告警不抛：熔断是辅助件，不能反拖取数主流程。"""
+        try:
+            atomic_write_json(self.path, {"families": families})
+        except OSError as exc:
+            print(f"[shared-circuit] 状态写失败 {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    @staticmethod
+    def _blank() -> dict:
+        return {"date": "", "trips": 0, "until": 0.0, "reason": "", "updated": ""}
+
+    def _effective(self, rec, now: datetime) -> dict:
+        """把原始记录折算成「此刻有效」的记录：跨日到解除时刻就清零，否则沿用昨日。"""
+        out = self._blank()
+        if not isinstance(rec, dict):
+            return out
+        out["date"] = str(rec.get("date") or "")
+        try:
+            out["trips"] = max(0, int(rec.get("trips") or 0))
+            out["until"] = float(rec.get("until") or 0.0)
+        except (TypeError, ValueError):
+            return self._blank()
+        out["reason"] = str(rec.get("reason") or "")
+        out["updated"] = str(rec.get("updated") or "")
+        if out["date"] == now.strftime("%Y-%m-%d"):
+            return out
+        if now.hour * 60 + now.minute >= self._reopen_min:
+            return self._blank()
+        return out          # 凌晨：沿用昨日状态，防出口没恢复时被反复撞
+
+    def _now(self) -> tuple[float, datetime]:
+        ts = float(self._clock())
+        return ts, datetime.fromtimestamp(ts)
+
+    # -- 对外接口 ------------------------------------------------------
+    def family(self, key: str) -> str:
+        return family_of(key, self.family_depth)
+
+    def should_call(self, key: str) -> tuple[bool, str]:
+        """现在能否请求该资源。返回 `(可调用, 原因)`；原因供调用方写降级日志。"""
+        ts, now = self._now()
+        fam = self.family(key)
+        st = self._effective(self._load().get(fam), now)
+        if st["trips"] >= self.day_stop_trips:
+            return False, f"{fam} 当日已熔断 {st['trips']} 次，停调至次日 {self.reopen_hhmm}"
+        if st["until"] > ts:
+            return False, f"{fam} 熔断中，剩余 {int(st['until'] - ts)}s"
+        return True, ""
+
+    def record_failure(self, key: str, reason: str = "") -> dict:
+        """记一次熔断（单轮重试全败时调一次）。同一秒内的重复失败只记一次。"""
+        ts, now = self._now()
+        fam = self.family(key)
+        data = self._load()
+        st = self._effective(data.get(fam), now)
+        stamp = now.strftime("%Y-%m-%dT%H:%M:%S")
+        if st["updated"] == stamp:          # 同一轮重试里的多次异常只算一次
+            return st
+        st["date"] = now.strftime("%Y-%m-%d")
+        st["trips"] = int(st["trips"]) + 1
+        st["until"] = ts + self.cooldown
+        st["reason"] = str(reason or "")[:120]
+        st["updated"] = stamp
+        data[fam] = st
+        self._save(data)
+        return st
+
+    def note_success(self, key: str) -> bool:
+        """成功一次即清零该族，立刻回到首选位。返回是否真的清掉了记录。"""
+        fam = self.family(key)
+        data = self._load()
+        if fam not in data:
+            return False
+        data.pop(fam, None)
+        self._save(data)
+        return True
+
+    def clear(self) -> None:
+        """清空全部族（运维手工解封 / 单测复位）。"""
+        self._save({})
+
+    def status(self, key: str) -> dict:
+        """只读快照：族名、是否可调、原因、当日次数与解除时间。不写文件。"""
+        ts, now = self._now()
+        fam = self.family(key)
+        st = self._effective(self._load().get(fam), now)
+        ok, why = self.should_call(key)
+        return {
+            "family": fam,
+            "callable": ok,
+            "reason": why,
+            "date": st["date"],
+            "trips": st["trips"],
+            "until": st["until"],
+            "cooldown_left": max(0.0, round(st["until"] - ts, 1)),
+        }
+
+    def snapshot(self) -> dict[str, dict]:
+        """全部族当前有效的 `{族: {trips, until, date, reason}}`，仅含还有效的记录。"""
+        _, now = self._now()
+        out = {}
+        for fam, rec in self._load().items():
+            st = self._effective(rec, now)
+            if st["trips"] or st["until"] > now.timestamp():
+                out[fam] = {
+                    "trips": st["trips"],
+                    "until": st["until"],
+                    "date": st["date"],
+                    "reason": st["reason"],
+                }
+        return out
 
 
 class ChainBudget:

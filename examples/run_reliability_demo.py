@@ -2,12 +2,13 @@
 """端到端可靠性演练：故障注入串通全套运维与容错原语（零联网、可复现）。
 
 所有临时文件落在系统临时目录，运行完自动清理，不修改仓库内任何文件。
-四个演练环节覆盖核心 SRE 机制：
+五个演练环节覆盖核心 SRE 机制：
 
   1. 上游容错与 Fail-Closed：ChainBudget + SourceCircuit + FailClosedGate + 外部心跳
   2. 通知降噪与可靠投递：MuteState（ops 静音、trade 硬放行）+ ReliableSender（退避与 pending 补发）
   3. 静默卡死防护：ops.watchdog（进度滞后告警 + 当日去重）
   4. 双账对账与在线热备：Ledger + ops.backup_db（WAL 热备校验）+ ops.reconcile（篡改检出）
+  5. 跨进程共享熔断：SharedCircuit（两个入口共读一份落盘状态，单轮冷却 / 单日停调 / 次日解除）
 
 用法：
     python3 examples/run_reliability_demo.py
@@ -32,7 +33,7 @@ from core.atomic_io import atomic_write_json                           # noqa: E
 from core.ledger import Ledger                                         # noqa: E402
 from core.matcher import OrderRequest, match_order                     # noqa: E402
 from data.quote import Quote                                           # noqa: E402
-from data.resilience import ChainBudget, FailClosedGate, SourceCircuit # noqa: E402
+from data.resilience import ChainBudget, FailClosedGate, SharedCircuit, SourceCircuit # noqa: E402
 from notify import mute                                                # noqa: E402
 from notify.delivery import ReliableSender                             # noqa: E402
 from ops.backup_db import backup_db                                    # noqa: E402
@@ -54,6 +55,22 @@ class _FakeResp:
 
     def __exit__(self, *args) -> None:
         return None
+
+
+class _EpochClock:
+    """以 datetime 驱动的 epoch 时钟，让「跨日 09:00 自动解除」这类断言可复现。"""
+
+    def __init__(self, when: datetime) -> None:
+        self.t = when.timestamp()
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+    def set(self, when: datetime) -> None:
+        self.t = when.timestamp()
 
 
 def _stage1_upstream_and_fail_closed(work: Path) -> str:
@@ -231,12 +248,48 @@ def _stage4_ledger_backup_and_reconcile(work: Path) -> str:
     return "WAL 热备 + quick_check 通过；注入 cash -100 篡改后对账检出并告警"
 
 
+def _stage5_shared_circuit(work: Path) -> str:
+    """环节 5：跨进程共享熔断——两个入口共读一份落盘状态，一次撞墙全体停手。"""
+    state_path = work / "shared_circuit.json"
+    clock = _EpochClock(datetime(2026, 5, 6, 10, 15, 0))
+    # 两个实例模拟两个「进程」（定时任务 / 补跑脚本），各自 new，状态只靠文件共享
+    cron_runner = SharedCircuit(
+        state_path, cooldown=60.0, day_stop_trips=2, reopen_hhmm="09:00", clock=clock
+    )
+    manual_runner = SharedCircuit(
+        state_path, cooldown=60.0, day_stop_trips=2, reopen_hhmm="09:00", clock=clock
+    )
+
+    # 起始：两个入口都能调
+    assert manual_runner.should_call("push.example.invalid")[0]
+
+    # 定时任务撞墙一次 → 手工补跑入口（同族子域）立刻被同一份状态拦住
+    cron_runner.record_failure("push.example.invalid", "timeout")
+    blocked, why = manual_runner.should_call("quote.example.invalid")
+    assert not blocked and "熔断中" in why
+
+    # 冷却过后恢复；当日再撞一次 → 达到单日上限，当日停调（换子域也绕不开）
+    clock.advance(61.0)
+    assert manual_runner.should_call("quote.example.invalid")[0]
+    cron_runner.record_failure("quote.example.invalid", "challenge")
+    stopped, why_stop = manual_runner.should_call("push.example.invalid")
+    assert not stopped and "停调" in why_stop
+
+    # 次日 09:00 之前仍沿用昨日状态（防凌晨任务反复撞），09:00 之后自动解除
+    clock.set(datetime(2026, 5, 7, 8, 0, 0))
+    assert not manual_runner.should_call("push.example.invalid")[0]
+    clock.set(datetime(2026, 5, 7, 9, 1, 0))
+    assert manual_runner.should_call("push.example.invalid")[0]
+    return "同族子域共享熔断；冷却 60s → 当日 2 次停调 → 次日 09:00 自动解除"
+
+
 def main() -> int:
     stages = [
         ("1. 行情熔断与 Fail-Closed", _stage1_upstream_and_fail_closed),
         ("2. 告警降噪与可靠补发", _stage2_mute_and_reliable_delivery),
         ("3. 进度看门狗与去重", _stage3_progress_watchdog),
         ("4. WAL 热备与双账对账", _stage4_ledger_backup_and_reconcile),
+        ("5. 跨进程共享熔断", _stage5_shared_circuit),
     ]
     with tempfile.TemporaryDirectory(prefix="paper-bot-core-drill-") as tmp:
         work = Path(tmp)

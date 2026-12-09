@@ -7,6 +7,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+import json
+from pathlib import Path
+import tempfile
 import threading
 import unittest
 from dataclasses import FrozenInstanceError
@@ -16,9 +20,11 @@ from data import quote as q
 from data.resilience import (
     ChainBudget,
     FailClosedGate,
+    SharedCircuit,
     SourceCircuit,
     SourceRateLimited,
     TokenBucket,
+    family_of,
     is_rate_limited,
 )
 
@@ -399,6 +405,192 @@ class TestFailClosedGate(unittest.TestCase):
             g.evaluate(-1, 0)
         with self.assertRaises(ValueError):
             g.evaluate(1, -1)
+
+
+class _EpochClock:
+    """以 datetime 驱动的 epoch 时钟：跨进程熔断要按「日 + 时刻」判跨日解除。"""
+
+    def __init__(self, when: "datetime") -> None:
+        self.t = when.timestamp()
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+    def set(self, when: "datetime") -> None:
+        self.t = when.timestamp()
+
+
+class TestFamilyOf(unittest.TestCase):
+    def test_subdomains_collapse_to_family(self):
+        for raw in ("a.b.example.com", "https://a.example.com/x?y=1", "push.example.com:8080"):
+            self.assertEqual(family_of(raw), "example.com", raw)
+
+    def test_bare_family_and_short_hosts_stay_as_is(self):
+        self.assertEqual(family_of("example.com"), "example.com")
+        self.assertEqual(family_of("tdx"), "tdx")
+
+    def test_ip_and_empty(self):
+        self.assertEqual(family_of("203.0.113.7"), "203.0.113.7")
+        self.assertEqual(family_of(""), "")
+        self.assertEqual(family_of("   "), "")
+
+    def test_custom_depth(self):
+        self.assertEqual(family_of("a.b.example.com", 3), "b.example.com")
+        self.assertEqual(family_of("a.b.example.com", 1), "com")
+
+
+class TestSharedCircuit(unittest.TestCase):
+    """跨进程共享熔断：落盘状态、域名族聚合、单轮冷却、单日上限、次日解除。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "shared_circuit.json"
+        self.clock = _EpochClock(datetime(2026, 12, 9, 10, 0, 0))
+
+    def _circuit(self, **kwargs) -> SharedCircuit:
+        kwargs.setdefault("clock", self.clock)
+        return SharedCircuit(self.path, **kwargs)
+
+    def test_fresh_state_is_callable(self):
+        c = self._circuit()
+        ok, why = c.should_call("a.example.com")
+        self.assertTrue(ok)
+        self.assertEqual(why, "")
+        self.assertFalse(self.path.exists())     # 只读判定不建文件
+
+    def test_failure_cools_down_for_every_instance(self):
+        """核心：A 撞墙落盘后，B（另一个「进程」）立刻看得到，不再去撞。"""
+        a = self._circuit()
+        b = self._circuit()
+        self.assertTrue(b.should_call("a.example.com")[0])
+
+        st = a.record_failure("a.example.com", "timeout")
+        self.assertEqual(st["trips"], 1)
+        self.assertTrue(self.path.is_file())
+
+        ok, why = b.should_call("a.example.com")
+        self.assertFalse(ok)
+        self.assertIn("熔断中", why)
+        self.assertIn("60s", why)
+
+        # 冷却期内反复查询都不放行；冷却过后自动恢复
+        self.clock.advance(59.0)
+        self.assertFalse(b.should_call("a.example.com")[0])
+        self.clock.advance(2.0)
+        self.assertTrue(b.should_call("a.example.com")[0])
+
+    def test_subdomains_share_one_record(self):
+        c = self._circuit()
+        c.record_failure("push2his.example.com")
+        ok, why = c.should_call("quote.example.com")
+        self.assertFalse(ok)
+        self.assertIn("example.com", why)
+        self.assertEqual(list(c.snapshot()), ["example.com"])
+
+    def test_success_clears_the_family(self):
+        c = self._circuit()
+        c.record_failure("a.example.com")
+        self.assertTrue(c.note_success("a.example.com"))
+        self.assertTrue(c.should_call("a.example.com")[0])
+        self.assertFalse(c.note_success("a.example.com"))   # 已经没有记录
+
+    def test_same_second_failures_count_once(self):
+        c = self._circuit()
+        c.record_failure("a.example.com", "e1")
+        st = c.record_failure("a.example.com", "e2")
+        self.assertEqual(st["trips"], 1)
+
+    def test_day_stop_after_configured_trips(self):
+        c = self._circuit(day_stop_trips=2)
+        c.record_failure("a.example.com", "e1")
+        self.clock.advance(5.0)
+        c.record_failure("a.example.com", "e2")
+
+        ok, why = c.should_call("a.example.com")
+        self.assertFalse(ok)
+        self.assertIn("停调", why)
+
+        # 冷却早已过去也仍然停调（单日上限优先于单轮冷却）
+        self.clock.advance(3600.0)
+        ok2, why2 = c.should_call("a.example.com")
+        self.assertFalse(ok2)
+        self.assertIn("停调", why2)
+
+    def test_next_day_reopens_only_after_reopen_hhmm(self):
+        c = self._circuit(day_stop_trips=2, reopen_hhmm="09:00")
+        c.record_failure("a.example.com", "e1")
+        self.clock.advance(1.0)
+        c.record_failure("a.example.com", "e2")
+        self.assertFalse(c.should_call("a.example.com")[0])
+
+        # 次日 08:00：沿用昨日状态，仍停调（防凌晨任务在出口未恢复时又去撞）
+        self.clock.set(datetime(2026, 12, 10, 8, 0, 0))
+        ok, why = c.should_call("a.example.com")
+        self.assertFalse(ok)
+        self.assertIn("停调", why)
+
+        # 次日 09:00 之后：自动解除
+        self.clock.set(datetime(2026, 12, 10, 9, 1, 0))
+        self.assertTrue(c.should_call("a.example.com")[0])
+        self.assertEqual(c.snapshot(), {})
+
+    def test_missing_or_corrupt_state_is_treated_as_healthy(self):
+        self.path.write_text("{not json", encoding="utf-8")
+        c = self._circuit()
+        self.assertTrue(c.should_call("a.example.com")[0])
+        # 损坏文件不该拦住记账
+        self.assertEqual(c.record_failure("a.example.com")["trips"], 1)
+        self.assertTrue(json.loads(self.path.read_text(encoding="utf-8"))["families"])
+
+    def test_status_and_snapshot_are_read_only(self):
+        c = self._circuit()
+        st = c.status("a.example.com")
+        self.assertEqual(st["family"], "example.com")
+        self.assertTrue(st["callable"])
+        self.assertEqual(st["trips"], 0)
+
+        c.record_failure("a.example.com", "boom")
+        st2 = c.status("a.example.com")
+        self.assertFalse(st2["callable"])
+        self.assertEqual(st2["trips"], 1)
+        self.assertGreater(st2["cooldown_left"], 0.0)
+        self.assertIn("example.com", c.snapshot())
+
+    def test_clear_resets_everything(self):
+        c = self._circuit()
+        c.record_failure("a.example.com")
+        c.clear()
+        self.assertTrue(c.should_call("a.example.com")[0])
+
+    def test_state_file_is_atomic_json(self):
+        c = self._circuit()
+        c.record_failure("a.example.com", "boom")
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(set(raw), {"families"})
+        self.assertIn("example.com", raw["families"])
+        # 不留临时文件
+        leftovers = [p.name for p in self.path.parent.iterdir() if p.name != self.path.name]
+        self.assertEqual(leftovers, [])
+
+    def test_invalid_parameters(self):
+        for bad in (0, -1, float("inf")):
+            with self.assertRaises(ValueError):
+                SharedCircuit(self.path, cooldown=bad)
+        with self.assertRaises(ValueError):
+            SharedCircuit(self.path, day_stop_trips=0)
+        with self.assertRaises(ValueError):
+            SharedCircuit(self.path, family_depth=0)
+        with self.assertRaises(ValueError):
+            SharedCircuit(self.path, reopen_hhmm="9:00x")
+
+    def test_default_path_lives_under_data_dir(self):
+        c = SharedCircuit(clock=self.clock)
+        self.assertEqual(c.path.name, "shared_circuit.json")
+        self.assertEqual(c.path.parent.name, "state")
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ flowchart TB
     subgraph 数据层
         TDX["tdx/<br/>通达信协议 · 增量落盘 · 复权"]
         Q["data/quote.py<br/>多源行情"]
-        R["data/resilience.py<br/>超时预算 · 熔断 · Fail-Closed"]
+        R["data/resilience.py<br/>超时预算 · 熔断 · 跨进程共享熔断 · Fail-Closed"]
         LP["data/limit_pool.py<br/>涨跌停价"]
     end
 
@@ -93,10 +93,11 @@ flowchart TB
 
 ### 2. 多源行情容错与 Fail-Closed
 
-朴素的顺序重试（每源独立 timeout）在多源同时挂起时会把单次取价拉长到十几秒，且下次调用仍会重复撞向失效源。`data/resilience.py` 用三层机制收口：
+朴素的顺序重试（每源独立 timeout）在多源同时挂起时会把单次取价拉长到十几秒，且下次调用仍会重复撞向失效源。`data/resilience.py` 用四层机制收口：
 
 - **`ChainBudget`**：整条调用链共享总超时预算，每跳取 `min(cap, remaining)`，预算耗尽即止损返回；
 - **`SourceCircuit`**：源级短冷却（普通超时 5s、命中限流/挑战页 20s，成功即清零），故意采用短 TTL 以免上游恢复后被长期绕开；
+- **`SharedCircuit`**：落盘的跨进程熔断。多个入口（定时任务 / 补跑脚本 / 运维命令）共读一份状态，谁撞墙谁记账；按域名族聚合（`a.example.com` 与 `b.example.com` 共享一份，换子域绕不开）、单轮冷却、当日触发达上限即停调、次日指定时刻自动解除；
 - **`FailClosedGate`**：按单轮批量取数的 `(ok, failed)` 判定是否熔断——零样本或失败率达标时直接中止决策，防止基于残缺行情继续下单。
 
 ```python
@@ -105,6 +106,12 @@ for src in circuit.order(["tdx", "tencent", "sina"]):
     tmo = budget.slice(cap=6.0)
     if tmo <= 0:
         break
+
+# 跨进程：别的入口刚撞过的出口，本入口直接跳过
+shared = SharedCircuit()                     # 默认 <DATA_DIR>/state/shared_circuit.json
+ok, why = shared.should_call("quote.example.com")
+if not ok:
+    return cached, why                       # why 里带族名、剩余冷却秒或停调原因
 ```
 
 ### 3. 双账本与只读回放对账
@@ -141,7 +148,7 @@ T+1 解锁同样不靠猜：`rollover_t1(trade_date)` 按流水算可解锁量�
 - **`ops/guard.py` 的 `FileLockGuard`**：跨进程非阻塞文件锁。抢到锁先写 `{pid, start, tag}` 自述，抢不到则把「持锁者已跑多久、是否 ≥60s」追加一行 `lock_skip.jsonl`——「上一轮没跑完、cron 又拉起一轮」从此可统计，而不是只剩一句 stdout；锁文件以 `O_RDWR|O_CREAT` 打开，绝不截断持锁者自述；
 - **`notify/mute.py` + `notify/delivery.py`**：外围运维告警支持限时静音，但 `trade` 类信号硬放行；通道抖动时退避重试并落盘有界 pending 队列，恢复后优先补发当日未发消息（跨日自动清空）。
 
-可直接运行离线故障注入演练验证整条防线闭环：
+可直接运行离线故障注入演练验证整条防线闭环（熔断 / 补发 / 看门狗 / 对账 / 跨进程共享熔断五个环节）：
 
 ```bash
 python3 examples/run_reliability_demo.py
