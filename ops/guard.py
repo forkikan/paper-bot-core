@@ -12,6 +12,10 @@
     spawn    拉起后用 `wait_alive()` 复查一次，确认真的起来了；
     cap      当日告警上限（默认 5 条），超了就只写日志，避免崩溃循环刷屏。
 
+另有 `FileLockGuard`：给「同一轮任务不许双跑」的场景用的非阻塞文件锁。它除了互斥，
+还把被跳过的那一轮写成一行结构化 JSONL（含持锁者已跑多久、是否 >= 60s），
+这样「cron 拉起太密 / 某轮跑飞」才有据可查，而不是只剩一句 stdout。
+
 用法（crontab，每 5 分钟）：
 
     */5 * * * * cd /opt/paper-bot-core && python3 -m ops.guard \
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -34,9 +39,15 @@ from pathlib import Path
 
 from core.atomic_io import atomic_write_json
 
-__all__ = ["alive", "bump_counter", "guard_once"]
+try:
+    import fcntl
+except ImportError:  # pragma: no cover —— 非 POSIX 平台降级（见 FileLockGuard）
+    fcntl = None  # type: ignore[assignment]
+
+__all__ = ["alive", "bump_counter", "guard_once", "FileLockGuard", "LOCK_LONG_SECS"]
 
 DAILY_CAP = 5
+LOCK_LONG_SECS = 60.0
 
 
 def alive(pattern: str) -> bool:
@@ -138,6 +149,181 @@ def guard_once(
 
     return {"status": "spawned" if ok else "failed", "ts": ts, "count": n,
             "spawned": ok and not dry_run, "alerted": alerted}
+
+
+class FileLockGuard:
+    """非阻塞跨进程文件锁 + 结构化冲突归因（纯标准库，POSIX `flock`）。
+
+    定时任务最常见的双跑场景是「上一轮还没跑完，cron 又拉起一轮」。裸 `flock` 能挡住
+    双跑，但挡完之后**没人知道**：被跳过的那一轮只打一行 stdout，事后无法回答「跳过
+    了多少次、是不是某轮跑飞了」。两个具体坑：
+
+    * 锁文件用 `open(path, "w")` 打开会在**抢锁之前**就截断——持锁者写进去的自述被
+      后来者抹掉，归因就永远拿不到持锁时长；
+    * 抢锁失败直接 `return`，跳过次数只能靠数日志行，且没有「这次是不是异常长」的判断。
+
+    所以本类做三件事：
+
+    1. `os.open(O_RDWR|O_CREAT)` 打开（**不截断**），`flock(LOCK_EX|LOCK_NB)` 非阻塞抢锁；
+    2. 抢到就把 `{pid, start, tag}` 写进锁文件（持锁期间写，天然互斥），释放时清空；
+    3. 抢不到就追加一行 JSONL 到 `lock_skip.jsonl`（append-only，**不碰持锁者正在写的
+       状态文件**）：`{ts, date, hhmm, pid, tag, held_s, long, reason}`，其中
+       `long = held_s >= long_secs`（默认 60s）标记「不是瞬时抖动，是某轮跑飞」。
+
+    语义边界：
+    * 锁只表达「互斥」，不表达「该不该跑」——调用方自己决定抢不到时是退出还是降级；
+    * 无 `fcntl` 的平台（Windows）降级为不互斥并置 `degraded=True`，绝不因为缺
+      flock 让主任务起不来；
+    * 锁文件打不开（运行目录不可用）时判为**抢锁失败**并记 `reason=open_error`：
+      目录都坏了还硬跑，大概率产出坏数据。
+    """
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        tag: str = "",
+        skip_log_path: Path | str | None = None,
+        long_secs: float = LOCK_LONG_SECS,
+        clock=time.time,
+    ) -> None:
+        self.path = Path(path)
+        self.tag = str(tag)
+        self.skip_log_path = (
+            Path(skip_log_path) if skip_log_path is not None
+            else self.path.with_name("lock_skip.jsonl")
+        )
+        self.long_secs = float(long_secs)
+        self._clock = clock
+        self._fd: int | None = None
+        self.acquired = False
+        self.degraded = False
+        self.last_skip: dict | None = None
+
+    # -- 持锁者自述 ----------------------------------------------------
+    def holder(self) -> dict:
+        """读持锁者写下的 `{pid, start, tag}`；内容为空/损坏/不是对象返回 `{}`。"""
+        try:
+            raw = self.path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return {}
+        if not raw:
+            return {}
+        try:
+            info = json.loads(raw)
+        except ValueError:
+            return {}
+        return info if isinstance(info, dict) else {}
+
+    def holder_age(self) -> float | None:
+        """持锁者已跑了多久（秒）。优先用自述里的 `start`，退回文件 mtime，都拿不到给 None。"""
+        info = self.holder()
+        start = info.get("start")
+        if isinstance(start, (int, float)) and start > 0:
+            return max(0.0, float(self._clock()) - float(start))
+        try:
+            return max(0.0, float(self._clock()) - self.path.stat().st_mtime)
+        except OSError:
+            return None
+
+    # -- 抢锁 / 释放 ---------------------------------------------------
+    def acquire(self) -> bool:
+        """非阻塞抢锁。返回 True = 本进程持锁（或平台无 flock 降级放行）。"""
+        if self.acquired:
+            return True
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if fcntl is None:                                   # pragma: no cover
+            self.degraded = True
+            self.acquired = True
+            print(f"警告：平台无 fcntl，{self.path} 不做互斥（降级放行）", file=sys.stderr, flush=True)
+            return True
+        try:
+            fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as exc:
+            self._note_skip(None, reason=f"open_error:{type(exc).__name__}")
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # 抢不到：文件是用 O_CREAT 且**未截断**打开的，持锁者自述还在，能算出已跑多久
+            age = self.holder_age()
+            os.close(fd)
+            self._note_skip(age, reason="lock_busy")
+            return False
+        self._fd = fd
+        self.acquired = True
+        self._write_self()
+        return True
+
+    def _write_self(self) -> None:
+        """把本轮自述写进锁文件（`ftruncate` + 重写，绝不截断后再抢锁）。失败不影响持锁。"""
+        if self._fd is None:
+            return
+        blob = json.dumps(
+            {"pid": os.getpid(), "start": self._clock(), "tag": self.tag},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            os.ftruncate(self._fd, 0)
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            os.write(self._fd, blob)
+        except OSError:
+            pass      # 自述只是给后来者归因用，写不进去不该让本轮失败
+
+    def release(self) -> None:
+        """释放锁并清空自述。幂等，可重复调用。"""
+        if self._fd is None:
+            self.acquired = False
+            return
+        try:
+            if fcntl is not None:
+                try:
+                    os.ftruncate(self._fd, 0)
+                except OSError:
+                    pass
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+            self.acquired = False
+
+    # -- 冲突归因 ------------------------------------------------------
+    def _note_skip(self, held_s: float | None, *, reason: str) -> dict:
+        """记一条锁冲突跳过：stdout 一行结构化 + JSONL 追加一行。绝不抛。"""
+        rec = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "date": time.strftime("%Y%m%d"),
+            "hhmm": time.strftime("%H%M"),
+            "pid": os.getpid(),
+            "tag": self.tag,
+            "held_s": None if held_s is None else round(float(held_s), 1),
+            "long": bool(held_s is not None and float(held_s) >= self.long_secs),
+            "reason": reason,
+        }
+        self.last_skip = rec
+        try:
+            self.skip_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.skip_log_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            print(f"[lock] 跳过记录写失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        print(
+            f"another process holds {self.path}, exit tag={self.tag} "
+            f"held={rec['held_s']}s long={int(rec['long'])} reason={reason}",
+            flush=True,
+        )
+        return rec
+
+    # -- 上下文管理 ----------------------------------------------------
+    def __enter__(self) -> "FileLockGuard":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.release()
 
 
 def main(argv: list[str] | None = None) -> int:

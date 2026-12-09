@@ -9,7 +9,7 @@
 
 T+1 约束：A 股股票 / 场内基金当日买入次日才可卖，体现在 `positions.sellable_shares`
 上——买入时只有 T+0 品种才把新股数计入可卖，其余等 `rollover_t1()`（每个交易日
-开盘前调一次）解锁。
+开盘前调一次）按流水解锁「`trade_date` 之前」买入的部分，当日新买与当日加仓仍锁定。
 """
 
 from __future__ import annotations
@@ -426,18 +426,59 @@ class Ledger:
             )
 
     def rollover_t1(self, trade_date: str) -> None:
-        """At EOD/SOD rollover, all shares become sellable (idempotent per trade_date)."""
+        """开盘前（SOD）解锁 `trade_date` **之前**买入的 T+1 持仓，当日新买与当日加仓保持锁定。
+
+        旧实现是 `UPDATE positions SET sellable_shares=shares`，两个洞：
+
+        1. **盘中误调即穿仓**：只要有人在交易时段（或补跑脚本里）调一次，当日刚买的
+           T+1 持仓立刻变成可卖——T+1 被穿成 T+0，且不报错；
+        2. **幂等只靠水位**：靠 `ledger_meta.last_rollover_date` 拦住同日重复调用。
+           水位与解锁不在同一个可自愈的判据里，一旦「水位写进去了、解锁没落全」，
+           之后同日的任何一次调用都会直接 return，漏解锁永远补不回来。
+
+        新实现不再猜「今天该不该解锁」，而是**按流水算可解锁量**：
+
+            可解锁量 = shares - 当日及以后买入的股数（该账户该标的 BUY 流水求和）
+
+        再与现有 `sellable_shares` 取大（只增不减），因此：
+
+        * 当日新开仓（`entry_date == trade_date`）与当日加仓部分天然保持锁定；
+        * 同日重复调用天然幂等，且能自愈历史上的漏解锁（不需要水位）；
+        * `t_plus_0=1` 的品种不受 T+1 约束，仍一次性全解锁。
+
+        宁可少解锁也不要多解锁：早解锁会让账本允许一笔本该被拒的卖出，晚解锁只是
+        少一次可卖机会，第二天自然恢复。
+        """
         now = _now_iso()
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT value FROM ledger_meta WHERE key='last_rollover_date'"
-            ).fetchone()
-            if row and trade_date <= str(row["value"]):
-                return
-            conn.execute("UPDATE positions SET sellable_shares=shares, updated_at=?", (now,))
             conn.execute(
-                "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('last_rollover_date', ?)",
-                (trade_date,),
+                """
+                UPDATE positions
+                SET sellable_shares = MAX(
+                        sellable_shares,
+                        MAX(0, shares - COALESCE(
+                            (SELECT SUM(t.shares) FROM trades t
+                              WHERE t.account_id = positions.account_id
+                                AND t.code = positions.code
+                                AND t.side = 'BUY'
+                                AND t.trade_date >= ?), 0))
+                    ),
+                    updated_at = ?
+                WHERE t_plus_0 = 0
+                  AND entry_date < ?
+                  AND sellable_shares < MAX(0, shares - COALESCE(
+                        (SELECT SUM(t.shares) FROM trades t
+                          WHERE t.account_id = positions.account_id
+                            AND t.code = positions.code
+                            AND t.side = 'BUY'
+                            AND t.trade_date >= ?), 0))
+                """,
+                (trade_date, now, trade_date, trade_date),
+            )
+            conn.execute(
+                "UPDATE positions SET sellable_shares=shares, updated_at=? "
+                "WHERE t_plus_0=1 AND sellable_shares < shares",
+                (now,),
             )
 
     # ------------------------------------------------------------ 统计

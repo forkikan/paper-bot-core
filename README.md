@@ -118,6 +118,10 @@ python3 -m ops.reconcile --db runtime/paper.db          # 退出码 0 / 1
 python3 -m ops.reconcile --db runtime/paper.db --json   # JSON 输出
 ```
 
+报告另附一行「收盘轮已完成 / 未完成（依据 `state:cut=1500` / `clock`）」：优先看任务状态文件里收盘刻度落没落库，状态文件缺失或不是今天的才退回墙钟兜底（`eod_rollover_done`）。宁可晚判也不早判——按猜的时刻判「已完成」会让人去修一本本来正确的账。
+
+T+1 解锁同样不靠猜：`rollover_t1(trade_date)` 按流水算可解锁量（`shares - 当日及以后买入的股数`），当日新开仓与当日加仓天然保持锁定，盘中误调也不会把 T+1 穿成 T+0；同日重复调用幂等且能自愈历史漏解锁。
+
 回测引擎另维护独立内存账（`mirror`），结束时与流水回放、汇总表三方比对。
 
 ### 4. 交易日历防静默过期与变更冻结
@@ -134,6 +138,7 @@ python3 -m ops.reconcile --db runtime/paper.db --json   # JSON 输出
 定时任务常有两类静默盲区：进程活着、cron 返回 0 但业务进度不推进，以及整机断网或 cron 停摆导致本机告警发不出去。对应原语放在 `ops/` 与 `notify/`：
 
 - **`ops/watchdog.py`**：只读比对状态文件中的进度刻度（滞后超过 `max_lag` 告警并按日去重，主任务持锁运行时自动跳过），同时提供 Healthchecks 兼容的外部死人开关心跳（`ok` / `start` / `fail`，网络失败不阻断主流程）；
+- **`ops/guard.py` 的 `FileLockGuard`**：跨进程非阻塞文件锁。抢到锁先写 `{pid, start, tag}` 自述，抢不到则把「持锁者已跑多久、是否 ≥60s」追加一行 `lock_skip.jsonl`——「上一轮没跑完、cron 又拉起一轮」从此可统计，而不是只剩一句 stdout；锁文件以 `O_RDWR|O_CREAT` 打开，绝不截断持锁者自述；
 - **`notify/mute.py` + `notify/delivery.py`**：外围运维告警支持限时静音，但 `trade` 类信号硬放行；通道抖动时退避重试并落盘有界 pending 队列，恢复后优先补发当日未发消息（跨日自动清空）。
 
 可直接运行离线故障注入演练验证整条防线闭环：

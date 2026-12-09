@@ -21,11 +21,16 @@
 
 `--notify` / `--alert-state` 是可选告警钩子：仅在有差异时推送，同一自然日同一账户
 只推一次；不传时 CLI 行为逐字不变。退出码：0 = 一致；1 = 有差异；2 = 库/表不可读。
+
+报告另附一行「收盘轮已完成 / 未完成（依据 state:cut=1500 / clock）」，由
+`eod_rollover_done()` 判定：优先看任务状态文件里收盘刻度落没落库，状态文件缺失或
+不是今天的才退回墙钟兜底。这一行只用于归因，不影响退出码。
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import sqlite3
 import sys
@@ -33,12 +38,27 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import config
 from core.atomic_io import atomic_write_json
 
-__all__ = ["Diff", "Report", "reconcile", "reconcile_and_alert"]
+__all__ = [
+    "Diff",
+    "Report",
+    "reconcile",
+    "reconcile_and_alert",
+    "eod_rollover_done",
+    "format_report",
+]
 
 CASH_TOL = 0.01      # 分位以下的浮点误差不算差异
 SHARE_TOL = 0        # 股数必须是整数精确相等
+
+# 收盘轮事件判据（通用化，不含任何业务日历）：任务每轮把「已跑到哪个刻度」写进状态文件，
+# 收盘轮（最后一个刻度）落库那一刻，本轮所有账本动作都已提交。所以「状态文件里是不是
+# 收盘刻度」比「墙钟过了几点」更接近事实——墙钟只是兜底。
+EOD_CLOSE_CUTOFF = "1500"
+EOD_FALLBACK_HHMM = "1508"     # 收盘轮跑完 + 汇总落定的余量；宁可晚判（少解锁）不要早判
+EOD_STATE_REL = ("state", "runner_state.json")
 
 
 @dataclass
@@ -71,6 +91,9 @@ class Report:
     cash_replay: float = 0.0
     positions_book: dict[str, int] = field(default_factory=dict)
     positions_replay: dict[str, int] = field(default_factory=dict)
+    # 当日收盘轮是否已落库（None = 未推断）。仅作归因，不参与 ok 判定。
+    eod_done: bool | None = None
+    eod_basis: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -81,8 +104,63 @@ class Report:
             "trades": self.trades,
             "cash": {"book": self.cash_book, "replay": self.cash_replay},
             "positions": {"book": self.positions_book, "replay": self.positions_replay},
+            "eod": {"done": self.eod_done, "basis": self.eod_basis},
             "diffs": [d.as_dict() for d in self.diffs],
         }
+
+
+def _default_eod_state_path() -> Path:
+    """默认状态文件路径。延迟到调用时解析，避免 import 时快照 `config.DATA_DIR`。"""
+    return Path(config.DATA_DIR).joinpath(*EOD_STATE_REL)
+
+
+def _hhmm_minutes(hhmm: str) -> int:
+    """'1508' / '15:08' → 908（当日分钟数）。格式不对抛 ValueError。"""
+    s = str(hhmm).strip().replace(":", "")
+    if len(s) != 4 or not s.isdigit():
+        raise ValueError(f"hhmm 必须是 4 位 HHMM：{hhmm!r}")
+    h, m = int(s[:2]), int(s[2:])
+    if h > 23 or m > 59:
+        raise ValueError(f"hhmm 超出范围：{hhmm!r}")
+    return h * 60 + m
+
+
+def eod_rollover_done(
+    state_path: Path | str | None = None,
+    close_cutoff: str = EOD_CLOSE_CUTOFF,
+    fallback_hhmm: str = EOD_FALLBACK_HHMM,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """当日收盘轮（EOD rollover）是否已完成 → `(done, basis)`。basis 用于归因，别静默。
+
+    判据优先级（事件优先，墙钟兜底）：
+
+    1. **状态文件事件**：状态文件 `date` 是今天且 `last_cutoff == close_cutoff`
+       → `(True, "state:cut=1500")`；今天是今天但停在更早的刻度
+       （如 `1445`）→ `(False, "state:cut=1445")`——**此时哪怕墙钟已过兜底时刻也不判完成**。
+       这正是「按墙钟猜时刻」会假报的窗口：收盘轮没跑完，账本动作还没落库。
+    2. **墙钟兜底**：状态文件缺失 / 不是今天的 / 字段残缺 → 按 `fallback_hhmm`
+       与 `now` 比，basis 固定为 `"clock"`。
+
+    为什么宁可晚判：早判会让人去「修」一本本来正确的账，或者让下游以为可卖股数
+    已经解锁完毕。晚判只是少一次可卖机会。
+
+    `state_path=None` 时取 `config.DATA_DIR/state/runner_state.json`；`now=None` 取本机时间。
+    纯只读：不创建、不修改状态文件。
+    """
+    now = now or datetime.now()
+    close = str(close_cutoff).strip()
+    today8 = now.strftime("%Y%m%d")
+    path = Path(state_path) if state_path is not None else _default_eod_state_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        raw = None
+    if isinstance(raw, dict) and str(raw.get("date") or "") == today8:
+        cut = str(raw.get("last_cutoff") or "").strip()
+        if cut:
+            return (cut == close), f"state:cut={cut}"
+    return (now.hour * 60 + now.minute) >= _hhmm_minutes(fallback_hhmm), "clock"
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -100,8 +178,20 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
-def reconcile(db_path: Path | str, account_id: str = "main", as_of: str | None = None) -> Report:
-    """回放流水并与汇总比对。纯只读，不会写库。"""
+def reconcile(
+    db_path: Path | str,
+    account_id: str = "main",
+    as_of: str | None = None,
+    *,
+    eod_done: bool | None = None,
+    state_path: Path | str | None = None,
+) -> Report:
+    """回放流水并与汇总比对。纯只读，不会写库。
+
+    `eod_done` 是当日收盘轮是否已完成：不传就按 `eod_rollover_done(state_path)` 推断
+    （事件优先、墙钟兜底），传了就用调用方的判定并把 basis 记成 `explicit`。它只进
+    报告归因，不参与 `ok` 判定——本函数比的是现金与股数，不重放可卖股数。
+    """
     path = Path(db_path).expanduser()
     conn = _connect(path)
     try:
@@ -133,6 +223,10 @@ def reconcile(db_path: Path | str, account_id: str = "main", as_of: str | None =
             trades=len(trades),
             cash_book=float(acc["cash"]),
         )
+        if eod_done is None:
+            rep.eod_done, rep.eod_basis = eod_rollover_done(state_path)
+        else:
+            rep.eod_done, rep.eod_basis = bool(eod_done), "explicit"
 
         for t in trades:
             shares = int(t["shares"])
@@ -297,6 +391,10 @@ def format_report(rep: Report) -> str:
         f"  流水 {rep.trades} 笔｜现金 汇总 {rep.cash_book:.2f} / 回放 {rep.cash_replay:.2f}",
         f"  持仓 汇总 {len(rep.positions_book)} 只 / 回放 {len(rep.positions_replay)} 只",
     ]
+    if rep.eod_basis:
+        lines.append(
+            f"  收盘轮 {'已完成' if rep.eod_done else '未完成'}（依据 {rep.eod_basis}）"
+        )
     if rep.ok:
         lines.append("  结论：一致 ✅")
         return "\n".join(lines)
@@ -314,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", required=True, help="账本 sqlite 路径")
     ap.add_argument("--account", default="main", help="账户 id（默认 main）")
     ap.add_argument("--as-of", default=None, help="只回放该交易日（含）之前的流水，YYYY-MM-DD")
+    ap.add_argument("--eod-state", default=None,
+                    help="收盘轮进度状态文件（默认 <DATA_DIR>/state/runner_state.json）")
     ap.add_argument("--json", action="store_true", help="输出 JSON 而不是文本报告")
     ap.add_argument("--notify", action="store_true", help="有差异时推送告警（默认不推送）")
     ap.add_argument("--alert-state", default=None, help="告警去重状态文件（配 --notify 使用）")
@@ -334,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
                   else f"对账 {'一致' if outcome['ok'] else '有差异'}｜告警 {'已推送' if outcome['alerted'] else '未推送'}")
             return 0 if outcome["ok"] else 1
 
-        rep = reconcile(args.db, args.account, args.as_of)
+        rep = reconcile(args.db, args.account, args.as_of, state_path=args.eod_state)
     except (FileNotFoundError, RuntimeError, sqlite3.Error) as exc:
         print(f"对账无法执行：{exc}", file=sys.stderr)
         return 2
