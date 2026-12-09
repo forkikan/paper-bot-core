@@ -178,12 +178,15 @@ class MyStrategy(Strategy):
 ## 测试、巡检与门禁
 
 ```bash
+python3 -m ops.preflight                    # 一条命令跑完下列 5 项门禁（分步耗时 + 汇总判定）
 python3 -m unittest discover -s tests -t .   # 单元测试与端到端回测校验
 python3 -m ops.privacy_scan --strict         # 敏感路径 / 凭据扫描（命中即失败）
 python3 -m ops.check_doc_sync                # README 模块清单与磁盘文件一致性检查
 python3 -m ops.health_check                  # 离线健康巡检（加 --online 才联网）
 python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零联网）
 ```
+
+`ops/preflight.py` 与 `.github/workflows/ci.yml` 执行同一组命令（单测 / 隐私扫描 / 文档同步 / 示例回测 / 可靠性演练），每项都是独立子进程、退出码原样判定，任一项非零即整体失败（`--json` 输出机器可读结果）。本地与 CI 因此没有「门禁松紧不同」的缝隙。
 
 本仓库代码采用 AI 协同开发，架构边界、故障模型与验收标准由人工定义，协作红线与提交约束写在 [AGENTS.md](AGENTS.md)，并通过上述单测、脱敏扫描与文档同步检查强制校验。
 

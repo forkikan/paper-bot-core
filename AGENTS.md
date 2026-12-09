@@ -65,6 +65,14 @@ python3 examples/run_demo_backtest.py
 python3 examples/run_reliability_demo.py
 ```
 
+五项可以用一条命令串起来跑（分步耗时 + 汇总判定 + 非零退出码，`--json` 供 CI/归档）：
+
+```bash
+python3 -m ops.preflight          # 退出码 0 全通过 / 1 有失败 / 2 环境或参数问题
+```
+
+`ops.preflight` 只是**按顺序起子进程**，不实现也不放宽任何一条检查：每项退出码原样作为判定依据。手工逐条跑与走封装必须等价，出现差异以逐条为准并修封装。
+
 ## 5. 回滚顺序
 
 按代价从低到高优先选择：
