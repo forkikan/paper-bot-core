@@ -2,6 +2,16 @@
 
 本文件记录 `paper-bot-core` 的重要版本变更。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.1.0] - 2026-12-10
+
+聚焦数据血缘透明、只读开放契约、确定性盘后复盘卡片与 AI Agent 协作规范（延续 Python 3.10+ 标准库零依赖）。
+
+### Added
+- **显式数据审计契约 `DataAudit`（`data/resilience.py` + `data/quote.py`）**：记录交易日、主/实际命中的数据源、期望/成功/失败计数、覆盖率、是否降级与 `FailClosedDecision`，提供 `to_dict()` 与单行状态徽章 `badge()`；新增向后兼容入口 `data.quote.fetch_quotes_with_audit()`。
+- **统一只读快照与本地只读 API `ops/readonly_api.py`**：一模块两用——默认 `--once` 输出聚合只读 JSON 快照（账户现金/持仓/近期成交 + `health_check` + `reconcile`），`--serve` 启动强制本机回环（`localhost`）且仅允许 `GET` 的纯标准库 JSON 服务。
+- **确定性盘后复盘卡片 `notify/digest.py`**：零 LLM 依赖的单屏 Markdown 日报生成器（汇总数据源覆盖率徽章、双账对账结论、净值/收益、当日成交、持仓与风控拦截），支持 `--db --preview` 并无缝对接 `notify.webhook`。
+- **Agent Skill 规范 `SKILL.md`**：符合 Agent Skills 开放规范，指导 Claude Code / Codex / Gemini CLI 使用只读 JSON CLI 与离线回测工作流，并明确三条工程硬不变量。
+
 ## [1.0.0] - 2026-12-10
 
 首个稳定封板版本（Python 3.10+ 标准库、零第三方依赖）。

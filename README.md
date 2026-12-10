@@ -223,7 +223,7 @@ python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零
 - `tdx/sync.py`
 <!-- MODULES:END -->
 
-其余目录：`ops/` 为巡检、对账、守护与门禁脚本，`notify/`（`kook.py` / `webhook.py` / `delivery.py` / `mute.py`）为可选通知出口与降噪补发层（默认 dry-run），`examples/` 为运行示例，`tests/` 为测试套件。
+其余目录：`ops/` 为巡检、对账、守护、门禁与统一只读快照/本地只读 API（`readonly_api.py`），`notify/`（`kook.py` / `webhook.py` / `digest.py` / `delivery.py` / `mute.py`）为可选通知出口、确定性盘后复盘卡片与降噪补发层（默认 dry-run），`SKILL.md` 为 Agent Skills 开放规范指引，`examples/` 为运行示例，`tests/` 为测试套件。
 
 ---
 

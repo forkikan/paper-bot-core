@@ -21,6 +21,8 @@ import urllib.request
 import config
 from data.resilience import (
     ChainBudget,
+    DataAudit,
+    FailClosedGate,
     SourceCircuit,
     SourceRateLimited,
     is_rate_limited,
@@ -500,3 +502,53 @@ def fetch_quotes(
                     q.premium_rate = (q.price - iopv) / iopv
 
     return result
+
+
+def fetch_quotes_with_audit(
+    codes: list[str],
+    *,
+    use_tdx: bool = True,
+    enrich_meta: bool = True,
+    fetch_iopv: bool = True,
+    index_codes: set[str] | None = None,
+    chain_deadline: float = 10.0,
+    trade_date: str | None = None,
+    gate: FailClosedGate | None = None,
+) -> tuple[dict[str, Quote], DataAudit]:
+    """带显式 `DataAudit` 的批量取数入口，不破坏 `fetch_quotes()` 原签名。
+
+    返回 `(quotes, audit)`；调用方可直接把 `audit.badge()` 贴进盘后复盘卡片，
+    或依据 `audit.healthy` 决定是否放行后续选股/风控动作。
+    """
+    cleaned = [clean_code(c) for c in dict.fromkeys(codes) if clean_code(c)]
+    started = time.perf_counter()
+    quotes = fetch_quotes(
+        cleaned,
+        use_tdx=use_tdx,
+        enrich_meta=enrich_meta,
+        fetch_iopv=fetch_iopv,
+        index_codes=index_codes,
+        chain_deadline=chain_deadline,
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    day = trade_date or datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+    primary = "tdx" if use_tdx else "tencent"
+    actual_sources = [q.source for q in quotes.values() if q.source]
+    reason = ""
+    if cleaned and not quotes:
+        reason = "all_sources_failed"
+    elif primary not in actual_sources and actual_sources:
+        reason = f"fallback_from_{primary}"
+    elif len(quotes) < len(cleaned):
+        reason = f"partial_missing_{len(cleaned) - len(quotes)}"
+    audit = DataAudit.from_batch(
+        trade_date=day,
+        primary_source=primary,
+        actual_sources=actual_sources,
+        expected=len(cleaned),
+        ok=len(quotes),
+        degrade_reason=reason,
+        gate=gate,
+        elapsed_ms=elapsed_ms,
+    )
+    return quotes, audit

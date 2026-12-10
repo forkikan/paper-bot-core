@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paper-bot-core"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zero-dependency A-share daily paper trading & edge reliability core (Python 3.10+ stdlib + SQLite)."
 readme = "README.md"
 license = { file = "LICENSE" }

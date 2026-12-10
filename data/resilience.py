@@ -51,6 +51,7 @@ __all__ = [
     "TokenBucket",
     "FailClosedGate",
     "FailClosedDecision",
+    "DataAudit",
     "SourceRateLimited",
     "is_rate_limited",
     "RATE_LIMIT_COOLDOWN",
@@ -584,6 +585,128 @@ class FailClosedGate:
         if rate >= self.fail_ratio:
             return FailClosedDecision(True, rate, "failure_rate")
         return FailClosedDecision(False, rate, "ok")
+
+
+@dataclass(frozen=True)
+class DataAudit:
+    """一轮批量取数的显式来源与覆盖率审计（不可变，便于落盘、推送徽章与门禁断言）。
+
+    为什么独立建结构：防止「静默降级 + 半残数据继续出信号」。把实际命中的数据源、
+    期望/成功/失败计数、覆盖率、是否降级以及 `FailClosedDecision` 绑定到同一份审计
+    对象里，盘后复盘卡片、只读快照与健康巡检就能直接透传数据血缘。
+    """
+
+    trade_date: str
+    primary_source: str
+    actual_sources: tuple[str, ...]
+    expected: int
+    ok: int
+    failed: int
+    degraded: bool
+    degrade_reason: str = ""
+    fail_closed: FailClosedDecision | None = None
+    elapsed_ms: float | None = None
+
+    @property
+    def coverage_ratio(self) -> float:
+        """覆盖率 `ok / expected`，范围 `[0.0, 1.0]`；`expected <= 0` 返回 `0.0`。"""
+        if self.expected <= 0:
+            return 0.0
+        return min(1.0, max(0.0, self.ok / self.expected))
+
+    @property
+    def healthy(self) -> bool:
+        """是否通过最低健康线：至少取到 1 条有效样本且未被 `FailClosedGate` 熔断。"""
+        if self.fail_closed is not None and self.fail_closed.tripped:
+            return False
+        return self.ok > 0
+
+    @classmethod
+    def from_batch(
+        cls,
+        *,
+        trade_date: str,
+        primary_source: str,
+        actual_sources: list[str] | tuple[str, ...],
+        expected: int,
+        ok: int,
+        degrade_reason: str = "",
+        gate: FailClosedGate | None = None,
+        elapsed_ms: float | None = None,
+    ) -> DataAudit:
+        """从批量取数计数构造 `DataAudit`，自动去重来源、计算失败数与降级标志。"""
+        exp = max(0, int(expected))
+        got = max(0, int(ok))
+        failed = max(0, exp - got)
+        seen: list[str] = []
+        for src in actual_sources:
+            s = str(src).strip()
+            if s and s not in seen:
+                seen.append(s)
+        sources_tuple = tuple(seen)
+        primary = str(primary_source).strip()
+        degraded = bool(degrade_reason) or (
+            bool(sources_tuple) and (sources_tuple != (primary,))
+        ) or (exp > 0 and got == 0)
+        decision = gate.evaluate(got, failed) if gate is not None else None
+        return cls(
+            trade_date=str(trade_date),
+            primary_source=primary,
+            actual_sources=sources_tuple,
+            expected=exp,
+            ok=got,
+            failed=failed,
+            degraded=degraded,
+            degrade_reason=str(degrade_reason),
+            fail_closed=decision,
+            elapsed_ms=None if elapsed_ms is None else round(float(elapsed_ms), 1),
+        )
+
+    def to_dict(self) -> dict:
+        """导出为纯 JSON 可序列化字典，供只读快照与复盘卡片直接消费。"""
+        return {
+            "trade_date": self.trade_date,
+            "primary_source": self.primary_source,
+            "actual_sources": list(self.actual_sources),
+            "expected": self.expected,
+            "ok": self.ok,
+            "failed": self.failed,
+            "coverage_ratio": round(self.coverage_ratio, 4),
+            "degraded": self.degraded,
+            "degrade_reason": self.degrade_reason,
+            "healthy": self.healthy,
+            "elapsed_ms": self.elapsed_ms,
+            "fail_closed": None
+            if self.fail_closed is None
+            else {
+                "tripped": self.fail_closed.tripped,
+                "failure_rate": round(self.fail_closed.failure_rate, 4),
+                "reason": self.fail_closed.reason,
+            },
+        }
+
+    def badge(self) -> str:
+        """单行状态徽章，可直接贴进推送卡片或日志。"""
+        if not self.actual_sources:
+            src_part = f"{self.primary_source}(无数据)"
+        elif self.actual_sources == (self.primary_source,):
+            src_part = self.primary_source
+        else:
+            chain = "→".join(self.actual_sources)
+            if self.primary_source and self.primary_source not in self.actual_sources:
+                chain = f"{self.primary_source}→{chain}"
+            src_part = f"{chain}(降级)"
+
+        pct = f"{self.coverage_ratio * 100:.1f}%"
+        if self.fail_closed is not None and self.fail_closed.tripped:
+            verdict = f"FAIL-CLOSED({self.fail_closed.reason})"
+        elif self.ok == 0:
+            verdict = "EMPTY"
+        elif self.degraded or self.failed > 0:
+            verdict = "DEGRADED"
+        else:
+            verdict = "OK"
+        return f"[{self.trade_date} | {src_part} | 覆盖率 {pct} ({self.ok}/{self.expected}) | {verdict}]"
 
 
 # 进程级共享实例：不同取数模块可各自持有自己的实例（源名集合不同），
