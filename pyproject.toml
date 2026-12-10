@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paper-bot-core"
+version = "1.0.0"
+description = "Zero-dependency A-share daily paper trading & edge reliability core (Python 3.10+ stdlib + SQLite)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["a-share", "paper-trading", "backtest", "sqlite", "reliability", "zero-dependency"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/forkikan/paper-bot-core"
+Repository = "https://github.com/forkikan/paper-bot-core"
+
+[tool.setuptools]
+py-modules = ["config"]
+packages = ["core", "data", "notify", "ops", "tdx"]

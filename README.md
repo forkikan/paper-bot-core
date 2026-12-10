@@ -11,6 +11,7 @@
 ```bash
 git clone https://github.com/forkikan/paper-bot-core.git
 cd paper-bot-core
+pip install -e . --no-build-isolation        # 可选：标准库零依赖，也可直接 python3 运行
 python3 examples/run_demo_backtest.py        # 离线回测 + 三账一致性校验
 python3 examples/run_reliability_demo.py     # 离线故障注入演练（熔断 / 补发 / 看门狗 / 对账）
 ```
@@ -222,7 +223,7 @@ python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零
 - `tdx/sync.py`
 <!-- MODULES:END -->
 
-其余目录：`ops/` 为巡检、对账、守护与门禁脚本，`notify/kook.py` 为可选通知出口（默认 dry-run），`examples/` 为运行示例，`tests/` 为测试套件。
+其余目录：`ops/` 为巡检、对账、守护与门禁脚本，`notify/`（`kook.py` / `webhook.py` / `delivery.py` / `mute.py`）为可选通知出口与降噪补发层（默认 dry-run），`examples/` 为运行示例，`tests/` 为测试套件。
 
 ---
 
@@ -234,7 +235,8 @@ python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零
 | --- | --- | --- |
 | `PBC_DATA_DIR` | 运行时数据目录（账本、缓存、日志） | `<repo>/runtime` |
 | `PBC_DRY_RUN` | 通知与执行类动作干跑开关 | `true` |
-| `KOOK_BOT_TOKEN` / `KOOK_CHANNEL_ID` | 可选通知出口凭据 | 空（dry-run） |
+| `KOOK_BOT_TOKEN` / `KOOK_CHANNEL_ID` | 可选 KOOK 通知凭据 | 空（dry-run） |
+| `PBC_WEBHOOK_URL` / `PBC_WEBHOOK_FORMAT` | 通用 Webhook 地址与格式（`generic`/`feishu`/`dingtalk`/`slack`） | 空 / `generic` |
 
 **明确边界**：不接实盘交易接口；不包含实际盈利策略；仅面向日频场景（不做分钟级高频）；公开行情源不保证历史除权与停牌数据的绝对完整。
 
