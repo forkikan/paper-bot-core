@@ -21,6 +21,8 @@ from pathlib import Path
 # 建议优先通过环境变量或 .env 注入，不落盘到代码文件。
 # KOOK_BOT_TOKEN = ""
 # KOOK_CHANNEL_ID = ""
+# WEBHOOK_URL = ""
+# WEBHOOK_FORMAT = "generic"  # generic | feishu | dingtalk | slack
 # PAPER_DRY_RUN = True
 
 # ------------------------------------------------------------------ 账户与风控

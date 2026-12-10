@@ -85,9 +85,11 @@ TDX_WORKERS: int = _env_int("PBC_TDX_WORKERS", 3)
 TDX_PAGE_SIZE: int = 800
 
 # ------------------------------------------------------------------ 通知凭据
-# 留空时 notify.kook 一律走 dry-run / 返回明确错误，绝不崩溃。
+# 留空时 notify.kook / notify.webhook 一律走 dry-run / 返回明确错误，绝不崩溃。
 KOOK_BOT_TOKEN: str = _env("KOOK_BOT_TOKEN", "")
 KOOK_CHANNEL_ID: str = _env("KOOK_CHANNEL_ID", "")
+WEBHOOK_URL: str = _env("PBC_WEBHOOK_URL", "")
+WEBHOOK_FORMAT: str = _env("PBC_WEBHOOK_FORMAT", "generic")
 PAPER_DRY_RUN: bool = _env_bool("PBC_DRY_RUN", True)
 
 # ------------------------------------------------------------------ 账户与风控
