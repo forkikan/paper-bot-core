@@ -287,9 +287,14 @@ class TestReportCarriesEodAttribution(unittest.TestCase):
         rep = reconcile_mod.reconcile(self.db, ACCOUNT_MAIN, eod_done=False)
         self.assertTrue(rep.ok)
         self.assertIs(rep.eod_done, False)
+        state = self.root / "runner_state.json"
+        state.write_text(
+            json.dumps({"date": datetime.now().strftime("%Y%m%d"), "last_cutoff": "1445"}),
+            encoding="utf-8",
+        )
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = reconcile_mod.main(["--db", str(self.db), "--json"])
+            rc = reconcile_mod.main(["--db", str(self.db), "--eod-state", str(state), "--json"])
         self.assertEqual(rc, 0)
         self.assertFalse(json.loads(buf.getvalue())["eod"]["done"])
 
