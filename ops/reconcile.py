@@ -40,6 +40,7 @@ from pathlib import Path
 
 import config
 from core.atomic_io import atomic_write_json
+from core.trading_calendar import _now_cn
 
 __all__ = [
     "Diff",
@@ -145,10 +146,10 @@ def eod_rollover_done(
     为什么宁可晚判：早判会让人去「修」一本本来正确的账，或者让下游以为可卖股数
     已经解锁完毕。晚判只是少一次可卖机会。
 
-    `state_path=None` 时取 `config.DATA_DIR/state/runner_state.json`；`now=None` 取本机时间。
+    `state_path=None` 时取 `config.DATA_DIR/state/runner_state.json`；`now=None` 取上海时间。
     纯只读：不创建、不修改状态文件。
     """
-    now = now or datetime.now()
+    now = now or _now_cn()
     close = str(close_cutoff).strip()
     today8 = now.strftime("%Y%m%d")
     path = Path(state_path) if state_path is not None else _default_eod_state_path()
@@ -342,7 +343,7 @@ def reconcile_and_alert(
     处理——多推一条好过永远静音。不传 `notify` 时纯对账，行为与原 `reconcile` 一致。
     """
     rep = reconcile(db_path, account_id)
-    day = str(today) if today is not None else time.strftime("%Y-%m-%d")
+    day = str(today) if today is not None else _now_cn().strftime("%Y-%m-%d")
     out = {
         "ok": rep.ok,
         "account_id": account_id,

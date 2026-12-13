@@ -123,6 +123,54 @@ class TestAuditEdgeCases(unittest.TestCase):
         self.assertEqual(out[0].close, 10.0)
         self.assertEqual(out[1].close, 10.2)
 
+    def test_resilience_rejects_nan_and_inf(self) -> None:
+        from data.resilience import ChainBudget, SourceCircuit
+
+        with self.assertRaises(ValueError):
+            SourceCircuit(short=float("nan"))
+        with self.assertRaises(ValueError):
+            SourceCircuit(limited=float("inf"))
+        with self.assertRaises(ValueError):
+            SourceCircuit(short=-1.0)
+
+        with self.assertRaises(ValueError):
+            ChainBudget(total=float("nan"))
+        with self.assertRaises(ValueError):
+            ChainBudget(total=float("inf"))
+
+        budget = ChainBudget(total=10.0, clock=lambda: 100.0)
+        with self.assertRaises(ValueError):
+            budget.slice(float("nan"))
+        with self.assertRaises(ValueError):
+            budget.slice(5.0, floor=float("inf"))
+        self.assertEqual(budget.slice(0.0), 0.0)
+        self.assertEqual(budget.slice(-2.0), 0.0)
+        self.assertEqual(budget.slice(6.0), 6.0)
+
+    def test_reconcile_uses_cn_timezone_default(self) -> None:
+        import json
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from unittest import mock
+        from core.ledger import ACCOUNT_MAIN, Ledger
+        from ops import reconcile as reconcile_mod
+
+        fixed_cn = datetime(2026, 12, 14, 15, 10, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "runner_state.json"
+            state.write_text(json.dumps({"date": "20261214", "last_cutoff": "1500"}), encoding="utf-8")
+            with mock.patch.object(reconcile_mod, "_now_cn", return_value=fixed_cn):
+                done, basis = reconcile_mod.eod_rollover_done(state)
+                self.assertTrue(done)
+                self.assertEqual(basis, "state:cut=1500")
+
+                db = root / "paper.db"
+                Ledger(db, initial_cash=100_000.0)
+                out = reconcile_mod.reconcile_and_alert(db, ACCOUNT_MAIN)
+                self.assertEqual(out["date"], "2026-12-14")
+
 
 if __name__ == "__main__":
     unittest.main()

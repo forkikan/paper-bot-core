@@ -28,6 +28,7 @@ from unittest import mock
 
 from core.ledger import ACCOUNT_MAIN, Ledger
 from core.matcher import MatchResult, OrderRequest
+from core.trading_calendar import _now_cn
 from ops import guard as guard_mod
 from ops import reconcile as reconcile_mod
 
@@ -185,11 +186,11 @@ class TestEodRolloverDone(unittest.TestCase):
         self.state.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     def _today8(self) -> str:
-        return datetime.now().strftime("%Y%m%d")
+        return _now_cn().strftime("%Y%m%d")
 
     def _today_at(self, hour: int, minute: int = 0) -> datetime:
-        """今天但把时刻钉死，避免单测结果随跑测试的时间漂移。"""
-        return datetime.now().replace(hour=hour, minute=minute, second=0, microsecond=0)
+        """今天（上海时区）但把时刻钉死，避免单测结果随跑测试的时间漂移。"""
+        return _now_cn().replace(hour=hour, minute=minute, second=0, microsecond=0)
 
     def test_close_cutoff_in_state_means_done(self) -> None:
         self._write_state({"date": self._today8(), "last_cutoff": "1500"})
@@ -274,7 +275,7 @@ class TestReportCarriesEodAttribution(unittest.TestCase):
     def test_state_event_is_used_by_default(self) -> None:
         state = self.root / "runner_state.json"
         state.write_text(
-            json.dumps({"date": datetime.now().strftime("%Y%m%d"), "last_cutoff": "1500"}),
+            json.dumps({"date": _now_cn().strftime("%Y%m%d"), "last_cutoff": "1500"}),
             encoding="utf-8",
         )
         rep = reconcile_mod.reconcile(self.db, ACCOUNT_MAIN, state_path=state)
@@ -289,7 +290,7 @@ class TestReportCarriesEodAttribution(unittest.TestCase):
         self.assertIs(rep.eod_done, False)
         state = self.root / "runner_state.json"
         state.write_text(
-            json.dumps({"date": datetime.now().strftime("%Y%m%d"), "last_cutoff": "1445"}),
+            json.dumps({"date": _now_cn().strftime("%Y%m%d"), "last_cutoff": "1445"}),
             encoding="utf-8",
         )
         buf = io.StringIO()

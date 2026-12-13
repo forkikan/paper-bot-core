@@ -135,8 +135,14 @@ class SourceCircuit:
 
     def __init__(self, short: float = SHORT_COOLDOWN, limited: float = RATE_LIMIT_COOLDOWN,
                  clock=time.monotonic) -> None:
-        self.short = float(short)
-        self.limited = float(limited)
+        s = float(short)
+        lim = float(limited)
+        if not math.isfinite(s) or s < 0:
+            raise ValueError("short cooldown must be a finite non-negative number")
+        if not math.isfinite(lim) or lim < 0:
+            raise ValueError("limited cooldown must be a finite non-negative number")
+        self.short = s
+        self.limited = lim
         self._clock = clock
         self._until: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -432,7 +438,10 @@ class ChainBudget:
     """
 
     def __init__(self, total: float = 10.0, *, clock=time.monotonic) -> None:
-        self.total = max(0.0, float(total))
+        val = float(total)
+        if not math.isfinite(val):
+            raise ValueError("total budget must be finite")
+        self.total = max(0.0, val)
         self._clock = clock
         self._start = clock()
 
@@ -447,10 +456,16 @@ class ChainBudget:
 
     def slice(self, cap: float, *, floor: float = 0.0) -> float:
         """本跳可用的 timeout：`min(cap, 剩余预算)`；不足 `floor` 返回 0（表示别试了）。"""
-        rem = self.remaining()
-        if rem <= 0.0 or rem < floor:
+        c = float(cap)
+        fl = float(floor)
+        if not math.isfinite(c) or not math.isfinite(fl):
+            raise ValueError("cap and floor must be finite")
+        if c <= 0.0:
             return 0.0
-        return min(float(cap), rem)
+        rem = self.remaining()
+        if rem <= 0.0 or rem < fl:
+            return 0.0
+        return min(c, rem)
 
 
 @dataclass(frozen=True)
