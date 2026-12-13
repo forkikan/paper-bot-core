@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -97,6 +98,20 @@ def evaluate_variant(
             continue
         c = candidate.regimes[rg]
         b = baseline.regimes[rg]
+        if not all(
+            math.isfinite(v)
+            for v in (
+                c.total_return_pct,
+                c.max_drawdown_pct,
+                c.calmar,
+                b.total_return_pct,
+                b.max_drawdown_pct,
+                b.calmar,
+            )
+        ):
+            ok = False
+            reasons.append(f"[{rg}] 存在非有限数值 (NaN/Inf)")
+            continue
         d_ret = c.total_return_pct - b.total_return_pct
         d_dd = c.max_drawdown_pct - b.max_drawdown_pct  # 正数表示回撤收窄
         d_cal = c.calmar - b.calmar

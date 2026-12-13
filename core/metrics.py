@@ -81,19 +81,31 @@ def calmar_ratio(annual_return: float | None, max_drawdown: float | None) -> flo
 
 
 def win_rate(realized_pnls: Sequence[float]) -> float | None:
-    """胜率：已平仓交易中盈利笔数占比。没有平仓记录返回 None。"""
+    """胜率：已平仓交易中盈利笔数占比。没有平仓记录或含非法数值返回 None。"""
     if not realized_pnls:
         return None
-    wins = sum(1 for x in realized_pnls if float(x) > 0)
-    return wins / len(realized_pnls)
+    try:
+        xs = [float(x) for x in realized_pnls]
+    except (TypeError, ValueError):
+        return None
+    if not all(isfinite(x) for x in xs):
+        return None
+    wins = sum(1 for x in xs if x > 0)
+    return wins / len(xs)
 
 
 def profit_factor(realized_pnls: Sequence[float]) -> float | None:
-    """盈亏比：总盈利 / 总亏损绝对值。缺任一侧则比率无定义，返回 None。"""
+    """盈亏比：总盈利 / 总亏损绝对值。缺任一侧或含非法数值则比率无定义，返回 None。"""
     if not realized_pnls:
         return None
-    gains = sum(x for x in (float(v) for v in realized_pnls) if x > 0)
-    losses = -sum(x for x in (float(v) for v in realized_pnls) if x < 0)
+    try:
+        xs = [float(v) for v in realized_pnls]
+    except (TypeError, ValueError):
+        return None
+    if not all(isfinite(x) for x in xs):
+        return None
+    gains = sum(x for x in xs if x > 0)
+    losses = -sum(x for x in xs if x < 0)
     if gains <= 0 or losses <= 0:
         return None
     return gains / losses

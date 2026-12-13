@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from datetime import date as _date
 from typing import Any
 
 __all__ = [
@@ -33,16 +35,23 @@ class Lot:
     def __post_init__(self) -> None:
         if self.shares <= 0:
             raise ValueError(f"Lot.shares 必须为正整数，收到 {self.shares}")
-        if self.cost_price <= 0:
-            raise ValueError(f"Lot.cost_price 必须为正数，收到 {self.cost_price}")
+        if not math.isfinite(self.cost_price) or self.cost_price <= 0:
+            raise ValueError(f"Lot.cost_price 必须为有限正数，收到 {self.cost_price}")
         if not self.buy_date:
             raise ValueError("Lot.buy_date 不能为空")
 
     def is_sellable(self, current_date: str, t_plus: int = 1) -> bool:
-        """按日历字符串顺序判定该批次是否已过 T+N 锁定期。"""
+        """按日期判定该批次是否已过 T+N 锁定期。"""
         if t_plus <= 0:
             return True
-        return current_date > self.buy_date
+        if t_plus == 1:
+            return current_date > self.buy_date
+        try:
+            d_cur = _date.fromisoformat(current_date[:10])
+            d_buy = _date.fromisoformat(self.buy_date[:10])
+            return (d_cur - d_buy).days >= t_plus
+        except ValueError:
+            return current_date > self.buy_date
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -132,6 +141,9 @@ class LotBook:
         req = int(shares)
         if req <= 0:
             raise ValueError(f"卖出股数必须为正整数，收到 {shares}")
+        price = float(sell_price)
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError(f"卖出价格必须为有限正数，收到 {sell_price}")
         avail = self.sellable_shares(code, current_date)
         if req > avail:
             raise ValueError(
