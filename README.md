@@ -203,10 +203,12 @@ python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零
 ## 模块清单
 
 <!-- MODULES:BEGIN -->
+- `core/ablation.py`
 - `core/atomic_io.py`
 - `core/engine.py`
 - `core/indicators.py`
 - `core/ledger.py`
+- `core/lots.py`
 - `core/matcher.py`
 - `core/metrics.py`
 - `core/state_ledger.py`

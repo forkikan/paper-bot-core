@@ -2,6 +2,15 @@
 
 本文件记录 `paper-bot-core` 的重要版本变更。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.2.0] - 2026-12-13
+
+补充 T+1 批次仓位原语、多 Regime 消融证伪评估器与通用 JSONL 观测日志收割器（继续保持 Python 3.10+ 纯标准库零依赖）。
+
+### Added
+- **Lot 级 T+1 分批仓位原语 `core/lots.py`**：提供 `Lot` / `LotBook` / `TwoStageEntry`，支持同一标的跨日分批买入、按批次独立锁定 T+1、FIFO 核销防穿仓与两段式建仓状态机序列化回放。
+- **多 Regime 消融与降杠杆证伪评估器 `core/ablation.py` + `examples/ablation_demo.py`**：标准化评估候选变体在多行情窗口下的 Calmar / MaxDD / 收益回吐，并内置纯降杠杆对照组证伪判定与 Markdown 对比表渲染。
+- **通用只读观测日志收割器 `ops/obs_analyzer.py`**：支持任意 JSONL 静默观测日志的分组统计、样本量门槛（`min_samples`）门禁、胜率/均值/中位数/PF 计算与 Markdown/JSON 输出。
+
 ## [1.1.0] - 2026-12-10
 
 聚焦数据血缘透明、只读开放契约、确定性盘后复盘卡片与 AI Agent 协作规范（延续 Python 3.10+ 标准库零依赖）。
