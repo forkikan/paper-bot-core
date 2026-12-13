@@ -17,6 +17,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 from typing import Iterator
@@ -275,6 +276,20 @@ class Ledger:
         """Persist a matched trade atomically. Returns realized_pnl."""
         if not match.ok:
             raise ValueError(f"Cannot apply failed match: {match.reason}")
+        if match.side not in ("BUY", "SELL"):
+            raise ValueError(f"Invalid match side: {match.side!r}")
+        if int(match.shares) <= 0:
+            raise ValueError(f"Invalid match shares: {match.shares}")
+        for fname, fval in (
+            ("fill_price", match.fill_price),
+            ("amount", match.amount),
+            ("fee", match.fee),
+            ("tax", match.tax),
+        ):
+            if not math.isfinite(fval) or fval < 0:
+                raise ValueError(f"Invalid {fname}: {fval!r}")
+        if match.fill_price <= 0:
+            raise ValueError(f"Invalid fill_price: {match.fill_price!r}")
         now = ts or _now_iso()
         realized_pnl = 0.0
 

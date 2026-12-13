@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 import config
 from data.limit_pool import limit_pct_of, near_limit_down, near_limit_up
@@ -46,7 +47,7 @@ class AccountState:
         quotes = quotes or {}
         for code, pos in self.positions.items():
             q = quotes.get(code)
-            px = q.price if (q and q.price > 0) else pos.avg_cost
+            px = q.price if (q and math.isfinite(q.price) and q.price > 0) else pos.avg_cost
             mv += pos.shares * px
         return self.cash + mv
 
@@ -137,7 +138,13 @@ def match_order(
     if not is_trading_time(now_str):
         return MatchResult(False, f"非交易时段拒绝撮合: {now_str}")
 
-    if quote is None or quote.price <= 0 or quote.last_close <= 0:
+    if (
+        quote is None
+        or not math.isfinite(quote.price)
+        or quote.price <= 0
+        or not math.isfinite(quote.last_close)
+        or quote.last_close <= 0
+    ):
         return MatchResult(False, "实时行情缺失或无效，拒绝撮合")
 
     asset_type, t_plus_0, limit_pct = classify_asset(quote.code, quote.name)
@@ -152,14 +159,14 @@ def match_order(
     if side == "BUY":
         ask1 = quote.asks[0] if quote.asks else 0.0
         ask1_vol = quote.ask_vols[0] if quote.ask_vols else 0
-        if ask1 <= 0 or ask1_vol <= 0:
+        if not math.isfinite(ask1) or ask1 <= 0 or ask1_vol <= 0:
             return MatchResult(False, "卖一无挂单(涨停封死或盘口缺失)，拒买")
 
         if near_limit_up(ask1, quote.last_close, limit_pct):
             return MatchResult(False, f"卖一价 {ask1:.3f} 触及涨停板附近，拒绝追买")
 
         if asset_type == "lof":
-            if quote.premium_rate is None:
+            if quote.premium_rate is None or not math.isfinite(quote.premium_rate):
                 return MatchResult(False, "LOF 缺少可靠 IOPV 溢价率，保守拒买")
             if quote.premium_rate > config.LOF_MAX_BUY_PREMIUM:
                 return MatchResult(
@@ -230,7 +237,7 @@ def match_order(
 
     bid1 = quote.bids[0] if quote.bids else 0.0
     bid1_vol = quote.bid_vols[0] if quote.bid_vols else 0
-    if bid1 <= 0 or bid1_vol <= 0:
+    if not math.isfinite(bid1) or bid1 <= 0 or bid1_vol <= 0:
         return MatchResult(False, "买一无挂单(跌停封死或盘口缺失)，无法卖出")
     # 与买入侧对称：贴跌停板不主动卖出——封死时成交概率极低，硬记一笔「卖在跌停价」
     # 是把最坏价格当成可成交价格。延到打开再卖，持仓保留给下一轮。

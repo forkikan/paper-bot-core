@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
 
@@ -90,9 +91,14 @@ def qfq_bars(bars: list[Bar], events: list[XdxrEvent]) -> list[Bar]:
             continue
 
         previous_close = bars[index - 1].close
-        if previous_close <= 0:
+        if not math.isfinite(previous_close) or previous_close <= 0:
             continue
 
+        if not all(
+            math.isfinite(v)
+            for v in (event.fenhong, event.songzhuangu, event.peigu, event.peigujia)
+        ):
+            continue
         dividend = event.fenhong / 10.0
         send = event.songzhuangu / 10.0
         rights = event.peigu / 10.0

@@ -72,5 +72,57 @@ class TestAuditEdgeCases(unittest.TestCase):
             bar_to_quote("600312", "平高电气", zero_bar, 10.0)
 
 
+    def test_matcher_rejects_nan_prices_and_lof_nan_premium(self) -> None:
+        from core.matcher import AccountState, OrderRequest, match_order
+        from data.quote import Quote
+
+        acc = AccountState("main", cash=200_000.0)
+        q_nan = Quote(
+            code="600312", name="平高电气", market=1, asset_type="stock", t_plus_0=False,
+            price=float("nan"), last_close=23.0, open=23.0, high=23.2, low=22.9, volume=1000.0, amount=2300000.0,
+            asks=[23.1], ask_vols=[10000], bids=[23.0], bid_vols=[10000],
+        )
+        res = match_order(OrderRequest("600312", "BUY", 100), q_nan, acc, "2026-12-11 10:00:00")
+        self.assertFalse(res.ok)
+
+        q_lof = Quote(
+            code="161125", name="标普LOF", market=0, asset_type="lof", t_plus_0=True,
+            price=2.0, last_close=2.0, open=2.0, high=2.02, low=1.99, volume=1000.0, amount=200000.0,
+            asks=[2.01], ask_vols=[10000], bids=[2.0], bid_vols=[10000],
+            premium_rate=float("nan"),
+        )
+        res_lof = match_order(OrderRequest("161125", "BUY", 100), q_lof, acc, "2026-12-11 10:00:00")
+        self.assertFalse(res_lof.ok)
+        self.assertIn("溢价率", res_lof.reason)
+
+    def test_ledger_apply_trade_rejects_invalid_shares_and_nan(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from core.ledger import ACCOUNT_MAIN, Ledger
+        from core.matcher import MatchResult, OrderRequest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "p.db", initial_cash=100_000.0)
+            bad_zero = MatchResult(True, "ok", "600312", "平高电气", "BUY", "stock", False, 20.0, 0, 0.0, 5.0, 0.0)
+            with self.assertRaises(ValueError):
+                ledger.apply_trade(ACCOUNT_MAIN, bad_zero, OrderRequest("600312", "BUY", 0), "2026-12-11")
+            bad_nan = MatchResult(True, "ok", "600312", "平高电气", "BUY", "stock", False, float("nan"), 100, 2000.0, 5.0, 0.0)
+            with self.assertRaises(ValueError):
+                ledger.apply_trade(ACCOUNT_MAIN, bad_nan, OrderRequest("600312", "BUY", 100), "2026-12-11")
+
+    def test_tdx_adjust_skips_nan_xdxr(self) -> None:
+        from tdx.adjust import qfq_bars
+        from tdx.protocol import Bar, XdxrEvent
+
+        bars = [
+            Bar("2026-12-10", 10.0, 10.5, 9.8, 10.0, 1000, 10000.0),
+            Bar("2026-12-11", 10.0, 10.5, 9.8, 10.2, 1000, 10200.0),
+        ]
+        ev = XdxrEvent("2026-12-11", 1, float("nan"), 0.0, 0.0, 0.0, 0.0)
+        out = qfq_bars(bars, [ev])
+        self.assertEqual(out[0].close, 10.0)
+        self.assertEqual(out[1].close, 10.2)
+
+
 if __name__ == "__main__":
     unittest.main()
