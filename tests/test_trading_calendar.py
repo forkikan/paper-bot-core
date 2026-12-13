@@ -87,6 +87,37 @@ class TestStaticCalendar(_CalendarTestCase):
             cal.is_cn_trading_day("2026-12-03", allow_probe=False), (True, "static")
         )
 
+    def test_2027_static_holidays_and_normal_workday(self) -> None:
+        # 国办发明电〔2026〕10 号（2026-11-05）
+        for day, reason in (
+            ("2027-01-01", "holiday:元旦"),
+            ("2027-02-05", "holiday:春节"),
+            ("2027-02-12", "holiday:春节"),
+            ("2027-04-05", "holiday:清明"),
+            ("2027-05-03", "holiday:劳动节"),
+            ("2027-06-09", "holiday:端午"),
+            ("2027-09-15", "holiday:中秋"),
+            ("2027-10-01", "holiday:国庆"),
+            ("2027-10-07", "holiday:国庆"),
+        ):
+            with self.subTest(day=day):
+                self.assertEqual(cal.is_cn_trading_day(day, allow_probe=False), (False, reason))
+        # 周末调休上班日对 A 股仍休市
+        for weekend_makeup in ("2027-01-31", "2027-02-14", "2027-05-08", "2027-09-26", "2027-10-09"):
+            with self.subTest(day=weekend_makeup):
+                self.assertEqual(cal.is_cn_trading_day(weekend_makeup, allow_probe=False), (False, "weekend"))
+        # 节后首个正常交易日
+        for open_day in ("2027-01-04", "2027-02-15", "2027-10-08"):
+            with self.subTest(day=open_day):
+                self.assertEqual(cal.is_cn_trading_day(open_day, allow_probe=False), (True, "static"))
+
+    def test_cn_timezone_is_utc_plus_8(self) -> None:
+        now = cal._now_cn()
+        self.assertIsNotNone(now.tzinfo)
+        self.assertEqual(now.utcoffset().total_seconds(), 8 * 3600)
+        self.assertEqual(cal.today8(), now.strftime("%Y%m%d"))
+        self.assertEqual(cal.now_hhmm(), now.strftime("%H%M"))
+
     def test_day_argument_formats(self) -> None:
         variants = (
             date(2026, 12, 6),

@@ -197,19 +197,21 @@ class TestHealthCheck(unittest.TestCase):
         self.assertEqual(rep["level"], "ok")
 
     def test_cross_year_window_is_warn(self) -> None:
-        # 静态表覆盖到 2026；12-05 距 2026-12-31 仅 26 天，应提前 warn 而非等元旦 fail。
-        with mock.patch.object(cal, "today8", return_value="20261205"), mock.patch.object(cal, "override_path", return_value=self.root / "cn_holidays.json"):
+        # 静态表覆盖到 max_year；该年 12-05 距年底仅 26 天，应提前 warn 而非等元旦 fail。
+        max_year = max(int(y) for y in cal._HOLIDAY_RANGES)
+        with mock.patch.object(cal, "today8", return_value=f"{max_year}1205"), mock.patch.object(cal, "override_path", return_value=self.root / "cn_holidays.json"):
             rep = health_check.check_calendar()
         self.assertEqual(rep["level"], "warn")
         self.assertTrue(any("仅剩" in line for line in rep["lines"]))
         self.assertTrue(any("cn_holidays.json" in line for line in rep["lines"]))
 
     def test_cross_year_window_boundary(self) -> None:
-        # 「不足 30 天」严格小于：12-01 距年底正好 30 天仍 ok，12-02 剩 29 天转 warn。
+        # 「不足 30 天」严格小于：末年 12-01 距年底正好 30 天仍 ok，12-02 剩 29 天转 warn。
+        max_year = max(int(y) for y in cal._HOLIDAY_RANGES)
         ov = self.root / "cn_holidays.json"
-        with mock.patch.object(cal, "today8", return_value="20261201"), mock.patch.object(cal, "override_path", return_value=ov):
+        with mock.patch.object(cal, "today8", return_value=f"{max_year}1201"), mock.patch.object(cal, "override_path", return_value=ov):
             self.assertEqual(health_check.check_calendar()["level"], "ok")
-        with mock.patch.object(cal, "today8", return_value="20261202"), mock.patch.object(cal, "override_path", return_value=ov):
+        with mock.patch.object(cal, "today8", return_value=f"{max_year}1202"), mock.patch.object(cal, "override_path", return_value=ov):
             self.assertEqual(health_check.check_calendar()["level"], "warn")
 
 

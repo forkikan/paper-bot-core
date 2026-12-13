@@ -10,7 +10,7 @@
 判定分三层，从严到宽：
 
   1. **周末**（`weekday() >= 5`）恒非交易日 —— A 股没有周末调休补班开市这回事；
-  2. **静态法定节假日表**（2025 / 2026，逐条按沪深交易所休市公告录入，见 `_HOLIDAY_RANGES`）；
+  2. **静态法定节假日表**（2025 / 2026 / 2027，按国务院办公厅节假日通知及沪深交易所休市公告录入，见 `_HOLIDAY_RANGES`）；
      另支持外部覆盖 `config.DATA_DIR/cn_holidays.json`（`{"holidays": [...], "extra_open": [...]}`），
      跨年不必改代码：文件不存在 / 解析失败 / 结构不对一律安全忽略，绝不抛给上层；
   3. **09:33 盘中自证** —— 静态表说过是交易日，再用 `sh000001` 的最新行情日期反证今天
@@ -35,7 +35,7 @@ import json
 import re
 import sys
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from core.atomic_io import atomic_write_json
@@ -63,7 +63,7 @@ __all__ = [
 # 之前只能用静态表（此时探针多半还返回上一交易日，会把正常交易日误判成休市）。
 PROBE_HHMM = "0933"
 
-# 交易所休市公告录入（上交所「年度休市安排」页面，2025 为上证公告〔2024〕38 号）。
+# 交易所休市公告 / 国务院办公厅节假日通知录入（2025 上证公告〔2024〕38 号；2027 国办发明电〔2026〕10 号）。
 # 每项 = (名称, 起始日, 结束日)，含区间内的周末（周末本就被第 1 层挡掉，写全只为可读）。
 _HOLIDAY_RANGES: dict[str, tuple[tuple[str, str, str], ...]] = {
     "2025": (
@@ -82,6 +82,15 @@ _HOLIDAY_RANGES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("端午", "2026-06-19", "2026-06-21"),
         ("中秋", "2026-09-25", "2026-09-27"),
         ("国庆", "2026-10-01", "2026-10-07"),
+    ),
+    "2027": (
+        ("元旦", "2027-01-01", "2027-01-03"),
+        ("春节", "2027-02-05", "2027-02-13"),
+        ("清明", "2027-04-03", "2027-04-05"),
+        ("劳动节", "2027-05-01", "2027-05-05"),
+        ("端午", "2027-06-09", "2027-06-09"),
+        ("中秋", "2027-09-15", "2027-09-15"),
+        ("国庆", "2027-10-01", "2027-10-07"),
     ),
 }
 
@@ -125,12 +134,25 @@ def probe_cache_path() -> Path:
     return _data_dir() / "live" / "calendar_probe.json"
 
 
+try:
+    from zoneinfo import ZoneInfo
+
+    _CN_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:          # noqa: BLE001 —— 极简容器缺 tzdata 时退化到固定 UTC+8
+    _CN_TZ = timezone(timedelta(hours=8))
+
+
+def _now_cn() -> datetime:
+    """显式返回北京时间（Asia/Shanghai），避免宿主机/容器为 UTC 或海外时区导致错位。"""
+    return datetime.now(_CN_TZ)
+
+
 def today8() -> str:
-    return datetime.now().strftime("%Y%m%d")
+    return _now_cn().strftime("%Y%m%d")
 
 
 def now_hhmm() -> str:
-    return datetime.now().strftime("%H%M")
+    return _now_cn().strftime("%H%M")
 
 
 def _norm_day(day) -> str | None:
@@ -221,7 +243,7 @@ def _write_probe_cache(day8: str, is_trading: bool, probe_date: str, source: str
             "is_trading_day": bool(is_trading),
             "source": source,
             "probe_date": probe_date,
-            "ts": datetime.now().isoformat(timespec="seconds"),
+            "ts": _now_cn().isoformat(timespec="seconds"),
         }
         # 只留最近 30 天，防文件无限长
         if len(data) > 30:
