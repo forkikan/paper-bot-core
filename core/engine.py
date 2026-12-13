@@ -65,6 +65,8 @@ def bar_to_quote(
     """
     asset_type, t_plus_0 = classify_basic(code)
     px = float(bar.close if price is None else price)
+    if not (px > 0 and px == px and px != float("inf")):
+        raise ValueError(f"bar_to_quote({code}) 收到非法价格: {px!r}")
     tick = 10.0 ** -decimal_point(code)
     half = px * slippage_bps / 10000.0
 

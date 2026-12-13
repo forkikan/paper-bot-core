@@ -60,6 +60,17 @@ class TestAuditEdgeCases(unittest.TestCase):
         self.assertAlmostEqual(win_rate([10.0, -5.0]), 0.5)
         self.assertAlmostEqual(profit_factor([10.0, -5.0]), 2.0)
 
+    def test_engine_bar_to_quote_rejects_bad_price(self) -> None:
+        from core.engine import bar_to_quote
+        from tdx.protocol import Bar
+
+        bad_bar = Bar("2026-12-11", 10.0, 10.5, 9.8, float("nan"), 1000, 10000.0)
+        with self.assertRaises(ValueError):
+            bar_to_quote("600312", "平高电气", bad_bar, 10.0)
+        zero_bar = Bar("2026-12-11", 10.0, 10.5, 9.8, 0.0, 1000, 10000.0)
+        with self.assertRaises(ValueError):
+            bar_to_quote("600312", "平高电气", zero_bar, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()
