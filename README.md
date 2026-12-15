@@ -211,6 +211,7 @@ python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零
 - `core/lots.py`
 - `core/matcher.py`
 - `core/metrics.py`
+- `core/signal_gate.py`
 - `core/state_ledger.py`
 - `core/strategy_api.py`
 - `core/ticklog.py`
@@ -220,6 +221,7 @@ python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零
 - `data/resilience.py`
 - `tdx/adjust.py`
 - `tdx/client.py`
+- `tdx/freshness.py`
 - `tdx/protocol.py`
 - `tdx/store.py`
 - `tdx/sync.py`

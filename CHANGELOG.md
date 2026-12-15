@@ -2,6 +2,14 @@
 
 本文件记录 `paper-bot-core` 的重要版本变更。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.3.0] - 2026-12-15
+
+补充本地 TDX 日线双锚点新鲜度守卫与跨周期日线收盘口径/滚动去重原语（继续保持 Python 3.10+ 纯标准库零依赖）。
+
+### Added
+- **TDX 双锚点日线新鲜度守卫 `tdx/freshness.py`**：强制按 `Asia/Shanghai` 与 `core.trading_calendar` 计算期望交易日（交易日 `>= 15:30` 要求当日，之前或休市日自动跨周末/法定假日回推），仅读 `sh000001` 与 `sz399001` 末 32 字节（O(1) IO）拦截盘后陈旧数据与沪深半同步（`FRESH` 退出码 `0` / `PARTIAL_STALE`·`STALE`·`MISSING` 退出码 `2`），提供 CLI `--json` 与单行状态徽章 `badge()`。
+- **跨周期日线收盘口径闸门与滚动去重原语 `core/signal_gate.py`**：提供纯函数 `align_daily_closes()`（盘中 `< 14:45` 拒评日线信号；尾盘/收盘窗口对同日 bar 覆盖 `live_price`、对昨日 bar 仅在有效 `live_price` 时追加合成当日收盘，缺实时价或未来日期 Fail-Closed 拒评）与 `prune_rolling_keys()`（严格按前导日期保留近 N 个自然日，正确跨越月末/年末/闰年边界）。
+
 ## [1.2.0] - 2026-12-13
 
 补充 T+1 批次仓位原语、多 Regime 消融证伪评估器与通用 JSONL 观测日志收割器（继续保持 Python 3.10+ 纯标准库零依赖）。
