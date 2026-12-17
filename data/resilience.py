@@ -46,6 +46,7 @@ from core.atomic_io import atomic_write_json
 __all__ = [
     "SourceCircuit",
     "SharedCircuit",
+    "DomainFailover",
     "family_of",
     "ChainBudget",
     "TokenBucket",
@@ -722,6 +723,97 @@ class DataAudit:
         else:
             verdict = "OK"
         return f"[{self.trade_date} | {src_part} | 覆盖率 {pct} ({self.ok}/{self.expected}) | {verdict}]"
+
+
+class DomainFailover:
+    """多域名自适应故障切换器（线程安全、时间片预算切分、可选联动 SharedCircuit）。
+
+    适用于同一上游提供主/备双域（或多镜像域名）的请求场景：
+    * 维护当前首选域名；首跳失败后自动翻转首选至下一个候选域，避免后续请求反复撞死域；
+    * 整次调用共享总超时 ``timeout``：首跳按 ``first_share``（默认 60%）切分，
+      次跳按剩余预算切分，防止多跳串行拖穿调用窗；
+    * 若传入 ``shared_circuit``，入口先查共享熔断，已停调时秒跳抛 ``RuntimeError``。
+    """
+
+    def __init__(
+        self,
+        domains: list[str] | tuple[str, ...],
+        *,
+        clock=time.monotonic,
+    ) -> None:
+        cleaned = tuple(dict.fromkeys(str(d).strip() for d in domains if str(d).strip()))
+        if len(cleaned) < 2:
+            raise ValueError("DomainFailover 至少需要 2 个非空候选域名")
+        self.domains = cleaned
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._preferred_idx = 0
+
+    def preferred(self) -> str:
+        with self._lock:
+            return self.domains[self._preferred_idx]
+
+    def ordered(self) -> tuple[str, ...]:
+        with self._lock:
+            idx = self._preferred_idx
+        return self.domains[idx:] + self.domains[:idx]
+
+    def reset(self) -> None:
+        with self._lock:
+            self._preferred_idx = 0
+
+    def _advance(self, failed_domain: str) -> str:
+        with self._lock:
+            if self.domains[self._preferred_idx] == failed_domain:
+                self._preferred_idx = (self._preferred_idx + 1) % len(self.domains)
+            return self.domains[self._preferred_idx]
+
+    def call(
+        self,
+        fn,
+        *,
+        timeout: float = 5.0,
+        first_share: float = 0.6,
+        min_slice: float = 1.5,
+        shared_circuit: SharedCircuit | None = None,
+        circuit_key: str | None = None,
+    ):
+        """依次在候选域名上调用 ``fn(domain, slice_timeout)``，首个成功即返回。"""
+        total = float(timeout)
+        share = float(first_share)
+        floor = float(min_slice)
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("timeout must be a finite positive number")
+        if not math.isfinite(share) or not (0 < share <= 1):
+            raise ValueError("first_share must be in (0, 1]")
+        if not math.isfinite(floor) or floor <= 0:
+            raise ValueError("min_slice must be a finite positive number")
+
+        order = self.ordered()
+        if shared_circuit is not None:
+            key = circuit_key or order[0]
+            ok, why = shared_circuit.should_call(key)
+            if not ok:
+                raise RuntimeError(f"shared_circuit open: {why}")
+
+        deadline = float(self._clock()) + total
+        last_exc: Exception | None = None
+        for i, domain in enumerate(order):
+            rem = deadline - float(self._clock())
+            if i == 0:
+                slice_tmo = min(total, max(min(total, floor), total * share))
+            else:
+                if rem <= 0.2:
+                    slice_tmo = min(total, floor)
+                else:
+                    slice_tmo = min(total, max(min(total, floor), rem))
+            try:
+                return fn(domain, slice_tmo)
+            except Exception as exc:  # noqa: BLE001 —— 失败翻面并切下一域名
+                last_exc = exc
+                self._advance(domain)
+        assert last_exc is not None
+        raise last_exc
 
 
 # 进程级共享实例：不同取数模块可各自持有自己的实例（源名集合不同），

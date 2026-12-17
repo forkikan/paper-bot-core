@@ -2,6 +2,14 @@
 
 本文件记录 `paper-bot-core` 的重要版本变更。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.4.0] - 2026-12-17
+
+补充多域名自适应故障切换器与只读交易复盘分析原语（继续保持 Python 3.10+ 纯标准库零依赖）。
+
+### Added
+- **多域名自适应故障切换器 `data.resilience.DomainFailover`**：线程安全维护主/备多域首选顺序，首跳失败自动翻面避免后续请求反复撞死域；整次调用共享总超时预算并按 `first_share` / 剩余时间片切分，支持可选联动 `SharedCircuit` 跨进程熔断秒跳。
+- **只读交易复盘分析原语 `core/review_analytics.py`**：提供纯函数 `build_holding_spans()`（重放成交流水还原 `open` / `add` / `reduce` / `close` 四态标记与完整持仓周期）、`group_bar_marks()`（将四态买卖点按 K 线柱合并归组）以及 `build_daily_pnl_heatmap()` / `load_heatmap_from_db()`（产出 `equity` 权益变动与 `realized` 已实现盈亏双模式日度热力图与胜率汇总）。
+
 ## [1.3.0] - 2026-12-15
 
 补充本地 TDX 日线双锚点新鲜度守卫与跨周期日线收盘口径/滚动去重原语（继续保持 Python 3.10+ 纯标准库零依赖）。

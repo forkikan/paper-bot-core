@@ -197,7 +197,7 @@ class MyStrategy(Strategy):
    50 14 * * 1-5 cd /path/to/paper-bot-core && python3 examples/starter_paper.py --online --codes 600000,510300 --notify >> runtime/starter.log 2>&1
    ```
 
-其他进阶积木（按需选用）：`tdx/freshness.py`（双锚点本地日线新鲜度守卫）、`core/signal_gate.py`（尾盘日线收盘口径对齐与滚动去重）、`core/lots.py`（T+1 批次仓位）、`ops/readonly_api.py`（零依赖只读状态快照与 HTTP API）、`examples/ablation_demo.py`（多 Regime 消融评估）。
+其他进阶积木（按需选用）：`data/resilience.py`（含 `DomainFailover` 多域自适应切换）、`core/review_analytics.py`（持仓周期、四态买卖标记与双模式日度盈亏热力图）、`tdx/freshness.py`（双锚点本地日线新鲜度守卫）、`core/signal_gate.py`（尾盘日线收盘口径对齐与滚动去重）、`core/lots.py`（T+1 批次仓位）、`ops/readonly_api.py`（零依赖只读状态快照与 HTTP API）、`examples/ablation_demo.py`（多 Regime 消融评估）。
 
 ---
 
@@ -229,6 +229,7 @@ python3 examples/run_reliability_demo.py     # 可靠性故障注入演练（零
 - `core/lots.py`
 - `core/matcher.py`
 - `core/metrics.py`
+- `core/review_analytics.py`
 - `core/signal_gate.py`
 - `core/state_ledger.py`
 - `core/strategy_api.py`
