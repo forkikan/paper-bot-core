@@ -183,6 +183,24 @@ class MyStrategy(Strategy):
 
 ---
 
+## 3 步跑起你自己的模拟盘
+
+如果你想直接基于本仓库搭建自己的无人值守模拟盘，推荐复用 [`examples/starter_paper.py`](examples/starter_paper.py)（已串好文件锁、交易日历、多源行情 + `FailClosedGate`、撮合入账、双账本对账与 Webhook 通知），**无需改动 `core/` 源码**：
+
+1. **离线试跑闭环**：
+   ```bash
+   python3 examples/starter_paper.py --force
+   ```
+2. **替换你自己的策略**：复制 `examples/starter_paper.py` 为独立脚本，只改其中的 `decide_orders(state, quotes)`，返回 `OrderRequest` 列表即可；撮合、T+1、费用和对账全部自动生效。
+3. **接入实时行情与定时任务**：配好 `.env` 中的 `PBC_WEBHOOK_URL` / `PBC_WEBHOOK_FORMAT`（支持飞书 / 钉钉 / Slack）与 `PBC_DRY_RUN=false`，在交易日尾盘挂一条 cron：
+   ```cron
+   50 14 * * 1-5 cd /path/to/paper-bot-core && python3 examples/starter_paper.py --online --codes 600000,510300 --notify >> runtime/starter.log 2>&1
+   ```
+
+其他进阶积木（按需选用）：`tdx/freshness.py`（双锚点本地日线新鲜度守卫）、`core/signal_gate.py`（尾盘日线收盘口径对齐与滚动去重）、`core/lots.py`（T+1 批次仓位）、`ops/readonly_api.py`（零依赖只读状态快照与 HTTP API）、`examples/ablation_demo.py`（多 Regime 消融评估）。
+
+---
+
 ## 测试、巡检与门禁
 
 ```bash
