@@ -622,6 +622,7 @@ class DataAudit:
     degrade_reason: str = ""
     fail_closed: FailClosedDecision | None = None
     elapsed_ms: float | None = None
+    stale_count: int = 0
 
     @property
     def coverage_ratio(self) -> float:
@@ -649,6 +650,7 @@ class DataAudit:
         degrade_reason: str = "",
         gate: FailClosedGate | None = None,
         elapsed_ms: float | None = None,
+        stale_count: int = 0,
     ) -> DataAudit:
         """从批量取数计数构造 `DataAudit`，自动去重来源、计算失败数与降级标志。"""
         exp = max(0, int(expected))
@@ -676,6 +678,7 @@ class DataAudit:
             degrade_reason=str(degrade_reason),
             fail_closed=decision,
             elapsed_ms=None if elapsed_ms is None else round(float(elapsed_ms), 1),
+            stale_count=max(0, int(stale_count)),
         )
 
     def to_dict(self) -> dict:
@@ -692,6 +695,7 @@ class DataAudit:
             "degrade_reason": self.degrade_reason,
             "healthy": self.healthy,
             "elapsed_ms": self.elapsed_ms,
+            "stale_count": self.stale_count,
             "fail_closed": None
             if self.fail_closed is None
             else {
@@ -722,7 +726,8 @@ class DataAudit:
             verdict = "DEGRADED"
         else:
             verdict = "OK"
-        return f"[{self.trade_date} | {src_part} | 覆盖率 {pct} ({self.ok}/{self.expected}) | {verdict}]"
+        stale_part = f" | 过期 {self.stale_count}" if self.stale_count > 0 else ""
+        return f"[{self.trade_date} | {src_part} | 覆盖率 {pct} ({self.ok}/{self.expected}) | {verdict}{stale_part}]"
 
 
 class DomainFailover:

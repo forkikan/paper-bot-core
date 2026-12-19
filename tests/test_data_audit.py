@@ -115,6 +115,82 @@ class TestDataAudit(unittest.TestCase):
         self.assertEqual(audit.degrade_reason, "fallback_from_tdx")
         self.assertTrue(audit.healthy)
 
+    def test_quote_timestamp_parsing_and_staleness(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        cn_tz = timezone(timedelta(hours=8))
+        self.assertEqual(
+            quote_mod._parse_tencent_ts("20261218101530"),
+            "2026-12-18T10:15:30+08:00",
+        )
+        self.assertEqual(quote_mod._parse_tencent_ts("bad"), "")
+        self.assertEqual(
+            quote_mod._parse_sina_ts("2026-12-18", "10:15:30"),
+            "2026-12-18T10:15:30+08:00",
+        )
+        self.assertEqual(quote_mod._parse_sina_ts("", "10:15:30"), "")
+
+        now_trading = datetime(2026, 12, 18, 10, 20, 0, tzinfo=cn_tz)
+        self.assertFalse(
+            quote_mod.is_quote_stale("2026-12-18T10:18:00+08:00", volume=100, now=now_trading)
+        )
+        self.assertTrue(
+            quote_mod.is_quote_stale("2026-12-18T10:10:00+08:00", volume=100, now=now_trading)
+        )
+        self.assertFalse(
+            quote_mod.is_quote_stale("2026-12-18T09:25:00+08:00", volume=0, now=now_trading)
+        )
+        self.assertFalse(quote_mod.is_quote_stale("", volume=100, now=now_trading))
+        now_lunch = datetime(2026, 12, 18, 12, 0, 0, tzinfo=cn_tz)
+        self.assertFalse(
+            quote_mod.is_quote_stale("2026-12-18T11:29:00+08:00", volume=100, now=now_lunch)
+        )
+        now_sat = datetime(2026, 12, 19, 10, 20, 0, tzinfo=cn_tz)
+        self.assertFalse(
+            quote_mod.is_quote_stale("2026-12-18T15:00:00+08:00", volume=100, now=now_sat)
+        )
+
+    def test_data_audit_stale_count_and_badge(self) -> None:
+        audit = DataAudit.from_batch(
+            trade_date="2026-12-18",
+            primary_source="tdx",
+            actual_sources=["tdx"],
+            expected=4,
+            ok=4,
+            degrade_reason="stale_quotes_2",
+            stale_count=2,
+        )
+        self.assertTrue(audit.degraded)
+        self.assertEqual(audit.stale_count, 2)
+        self.assertEqual(audit.to_dict()["stale_count"], 2)
+        self.assertIn("| 过期 2]", audit.badge())
+
+        fake_q = quote_mod.Quote(
+            code="600519",
+            name="贵州茅台",
+            market=1,
+            asset_type="stock",
+            t_plus_0=False,
+            price=1500.0,
+            last_close=1480.0,
+            open=1485.0,
+            high=1510.0,
+            low=1480.0,
+            volume=1000.0,
+            amount=1.5e8,
+            quote_ts="2026-12-18T10:00:00+08:00",
+            stale=True,
+            source="tdx",
+        )
+        with patch.object(quote_mod, "fetch_quotes", return_value={"600519": fake_q}):
+            _, res_audit = quote_mod.fetch_quotes_with_audit(
+                ["600519"], use_tdx=True, trade_date="2026-12-18"
+            )
+        self.assertEqual(res_audit.stale_count, 1)
+        self.assertTrue(res_audit.degraded)
+        self.assertEqual(res_audit.degrade_reason, "stale_quotes_1")
+        self.assertIn("| 过期 1]", res_audit.badge())
+
 
 if __name__ == "__main__":
     unittest.main()

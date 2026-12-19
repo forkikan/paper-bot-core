@@ -100,6 +100,7 @@ flowchart TB
 - **`SourceCircuit`**：源级短冷却（普通超时 5s、命中限流/挑战页 20s，成功即清零），故意采用短 TTL 以免上游恢复后被长期绕开；
 - **`SharedCircuit`**：落盘的跨进程熔断。多个入口（定时任务 / 补跑脚本 / 运维命令）共读一份状态，谁撞墙谁记账；按域名族聚合（`a.example.com` 与 `b.example.com` 共享一份，换子域绕不开）、单轮冷却、当日触发达上限即停调、次日指定时刻自动解除；
 - **`FailClosedGate`**：按单轮批量取数的 `(ok, failed)` 判定是否熔断——零样本或失败率达标时直接中止决策，防止基于残缺行情继续下单。
+- **实时报价时间分离（`ts` vs `quote_ts`）**：`data/quote.py` 将本地抓取时刻（`ts`）与上游交易所报价时刻（`quote_ts`，腾讯/新浪原生携带；TDX 主源不返回时间戳，开启 `enrich_meta=True` 时零额外请求顺带补齐）拆开。连续竞价时段内若 `volume > 0` 且滞后超 `180s` 则标 `stale=True` 并计入 `DataAudit.stale_count`，不硬丢弃报价以免误伤停牌持仓估值。
 
 ```python
 budget = ChainBudget(10.0)

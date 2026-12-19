@@ -12,13 +12,14 @@ LOF IOPV/NAV is fetched via fundgz / Eastmoney lsjz with process cache.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import re
 import time
 import urllib.request
 
 import config
+from core.trading_calendar import is_cn_trading_day
 from data.resilience import (
     ChainBudget,
     DataAudit,
@@ -60,7 +61,9 @@ class Quote:
     pb: float | None = None
     iopv: float | None = None
     premium_rate: float | None = None
-    ts: str = ""
+    ts: str = ""          # 本地抓取时刻（fetch_ts）
+    quote_ts: str = ""    # 上游交易所报价时刻（北京时间 ISO 串；TDX 无此字段时由 enrich_meta 顺带从腾讯补齐）
+    stale: bool = False   # 仅连续竞价时段且 volume>0、quote_ts 滞后超阈值时置 True
     source: str = ""
 
     @property
@@ -68,6 +71,81 @@ class Quote:
         if self.last_close <= 0:
             return 0.0
         return (self.price - self.last_close) / self.last_close
+
+
+DEFAULT_QUOTE_MAX_AGE_SEC = 180.0
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _CN_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:  # noqa: BLE001 —— 极简容器缺 tzdata 时退化到固定 UTC+8
+    _CN_TZ = timezone(timedelta(hours=8))
+
+
+def _to_cn_datetime(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(_CN_TZ)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=_CN_TZ)
+    return now.astimezone(_CN_TZ)
+
+
+def _parse_tencent_ts(raw: str) -> str:
+    """解析腾讯 parts[30]（如 '20261219101530'）为北京时间 ISO 串；非法返回空串。"""
+    s = (raw or "").strip()
+    for fmt in ("%Y%m%d%H%M%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(s, fmt).replace(tzinfo=_CN_TZ)
+            return dt.isoformat(timespec="seconds")
+        except ValueError:
+            continue
+    return ""
+
+
+def _parse_sina_ts(date_str: str, time_str: str) -> str:
+    """解析新浪 parts[30]（日期）+ parts[31]（时间）为北京时间 ISO 串；非法返回空串。"""
+    d = (date_str or "").strip()
+    t = (time_str or "").strip()
+    if not d or not t:
+        return ""
+    try:
+        dt = datetime.strptime(f"{d} {t}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CN_TZ)
+        return dt.isoformat(timespec="seconds")
+    except ValueError:
+        return ""
+
+
+def is_quote_stale(
+    quote_ts: str,
+    *,
+    volume: float = 1.0,
+    now: datetime | None = None,
+    max_age_sec: float = DEFAULT_QUOTE_MAX_AGE_SEC,
+) -> bool:
+    """判断报价是否在连续竞价时段异常滞后。
+
+    保守豁免：无 ``quote_ts``（如 TDX 未经富化）、停牌/未成交（``volume <= 0``）、
+    非交易日或盘前/午休/收盘后一律返回 ``False``。
+    """
+    if not quote_ts or volume <= 0:
+        return False
+    cn_now = _to_cn_datetime(now)
+    trading, _ = is_cn_trading_day(cn_now.date(), allow_probe=False)
+    if not trading:
+        return False
+    hhmm = cn_now.strftime("%H%M")
+    if not ("0930" <= hhmm <= "1130" or "1300" <= hhmm <= "1500"):
+        return False
+    try:
+        qdt = datetime.fromisoformat(quote_ts)
+    except ValueError:
+        return False
+    if qdt.tzinfo is None:
+        qdt = qdt.replace(tzinfo=_CN_TZ)
+    else:
+        qdt = qdt.astimezone(_CN_TZ)
+    return (cn_now - qdt).total_seconds() > max_age_sec
 
 
 _SYMBOL_NAME_CACHE: dict[str, str] | None = None
@@ -201,6 +279,7 @@ def _fetch_tencent_raw(pairs: list[tuple[int, str]], timeout: float = 6.0) -> di
             "market_cap": mcap,
             "pe_dyn": pe_dyn or None,
             "pb": pb,
+            "quote_ts": _parse_tencent_ts(parts[30]) if len(parts) > 30 else "",
         }
     return out
 
@@ -260,6 +339,7 @@ def _fetch_sina_raw(pairs: list[tuple[int, str]], timeout: float = 6.0) -> dict[
             "ask_vols": ask_vols,
             "turnover_rate": None,
             "market_cap": None,
+            "quote_ts": _parse_sina_ts(parts[30], parts[31]) if len(parts) > 31 else "",
         }
     return out
 
@@ -332,6 +412,7 @@ def fetch_quotes(
     fetch_iopv: bool = True,
     index_codes: set[str] | None = None,
     chain_deadline: float = 10.0,
+    max_age_sec: float = DEFAULT_QUOTE_MAX_AGE_SEC,
 ) -> dict[str, Quote]:
     """Fetch real-time quotes for up to N codes with TDX -> Tencent -> Sina fallback.
 
@@ -351,7 +432,8 @@ def fetch_quotes(
     idx = set(index_codes or ())
     pairs = [(_INDEX_MARKET.get(c, tdx_store.market_id(c)) if c in idx else tdx_store.market_id(c), c)
              for c in cleaned]
-    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    now_dt = datetime.now(timezone.utc).astimezone()
+    now_iso = now_dt.isoformat(timespec="seconds")
     names_cache = _load_symbol_names()
     result: dict[str, Quote] = {}
 
@@ -427,6 +509,8 @@ def fetch_quotes(
                         q.pe_dyn = tx.get("pe_dyn")
                     if q.pb is None:
                         q.pb = tx.get("pb")
+                    if not q.quote_ts and tx.get("quote_ts"):
+                        q.quote_ts = tx["quote_ts"]
                 else:
                     asset_type, t_plus_0 = classify_basic(c)
                     result[c] = Quote(
@@ -451,6 +535,7 @@ def fetch_quotes(
                         pe_dyn=tx.get("pe_dyn"),
                         pb=tx.get("pb"),
                         ts=now_iso,
+                        quote_ts=tx.get("quote_ts", ""),
                         source="tencent",
                     )
 
@@ -489,6 +574,7 @@ def fetch_quotes(
                 bid_vols=sn["bid_vols"],
                 ask_vols=sn["ask_vols"],
                 ts=now_iso,
+                quote_ts=sn.get("quote_ts", ""),
                 source="sina",
             )
 
@@ -500,6 +586,10 @@ def fetch_quotes(
                 if iopv and iopv > 0:
                     q.iopv = iopv
                     q.premium_rate = (q.price - iopv) / iopv
+
+    # 5. Evaluate continuous-session quote freshness (non-destructive)
+    for q in result.values():
+        q.stale = is_quote_stale(q.quote_ts, volume=q.volume, now=now_dt, max_age_sec=max_age_sec)
 
     return result
 
@@ -534,6 +624,7 @@ def fetch_quotes_with_audit(
     day = trade_date or datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
     primary = "tdx" if use_tdx else "tencent"
     actual_sources = [q.source for q in quotes.values() if q.source]
+    stale_count = sum(1 for q in quotes.values() if q.stale)
     reason = ""
     if cleaned and not quotes:
         reason = "all_sources_failed"
@@ -541,6 +632,8 @@ def fetch_quotes_with_audit(
         reason = f"fallback_from_{primary}"
     elif len(quotes) < len(cleaned):
         reason = f"partial_missing_{len(cleaned) - len(quotes)}"
+    elif stale_count > 0:
+        reason = f"stale_quotes_{stale_count}"
     audit = DataAudit.from_batch(
         trade_date=day,
         primary_source=primary,
@@ -550,5 +643,6 @@ def fetch_quotes_with_audit(
         degrade_reason=reason,
         gate=gate,
         elapsed_ms=elapsed_ms,
+        stale_count=stale_count,
     )
     return quotes, audit
