@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -44,7 +45,7 @@ try:
 except ImportError:  # pragma: no cover —— 非 POSIX 平台降级（见 FileLockGuard）
     fcntl = None  # type: ignore[assignment]
 
-__all__ = ["alive", "bump_counter", "guard_once", "FileLockGuard", "LOCK_LONG_SECS"]
+__all__ = ["alive", "bump_counter", "check_resources", "guard_once", "FileLockGuard", "LOCK_LONG_SECS"]
 
 DAILY_CAP = 5
 LOCK_LONG_SECS = 60.0
@@ -60,6 +61,52 @@ def alive(pattern: str) -> bool:
     except FileNotFoundError:
         print("警告：系统没有 pgrep，无法检查进程存活", file=sys.stderr, flush=True)
         return False
+
+
+def _read_mem_available_mb(meminfo_path: Path | str = "/proc/meminfo") -> float | None:
+    """读取 Linux ``/proc/meminfo`` 的 ``MemAvailable``（MB）；非 Linux 或缺失返回 ``None``。"""
+    try:
+        for line in Path(meminfo_path).read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return round(int(parts[1]) / 1024.0, 1)
+    except OSError:
+        return None
+    except ValueError:
+        return None
+    return None
+
+
+def check_resources(
+    path: Path | str = ".",
+    *,
+    min_disk_mb: float = 256.0,
+    min_mem_mb: float = 128.0,
+    meminfo_path: Path | str = "/proc/meminfo",
+) -> dict:
+    """边缘设备运行前轻量资源准入检查（纯标准库，零外部依赖）。
+
+    面向 1GB ARM / 小容量 eMMC 节点：在执行回补、全量快照或批量落库前先核查磁盘剩余与
+    Linux ``MemAvailable``；非 Linux 环境 ``mem_avail_mb`` 为 ``None``（不误报拒绝）。
+    """
+    target = Path(path)
+    probe = target if target.exists() else target.parent
+    disk_free_mb = round(shutil.disk_usage(probe).free / (1024.0 * 1024.0), 1)
+    mem_avail_mb = _read_mem_available_mb(meminfo_path)
+    reasons: list[str] = []
+    if disk_free_mb < min_disk_mb:
+        reasons.append(f"disk_low({disk_free_mb}MB<{min_disk_mb}MB)")
+    if mem_avail_mb is not None and mem_avail_mb < min_mem_mb:
+        reasons.append(f"mem_low({mem_avail_mb}MB<{min_mem_mb}MB)")
+    return {
+        "ok": not reasons,
+        "disk_free_mb": disk_free_mb,
+        "mem_avail_mb": mem_avail_mb,
+        "min_disk_mb": float(min_disk_mb),
+        "min_mem_mb": float(min_mem_mb),
+        "reasons": reasons,
+    }
 
 
 def bump_counter(state_path: Path, today: str) -> int:

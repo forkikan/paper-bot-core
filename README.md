@@ -90,7 +90,19 @@ flowchart TB
 | --- | --- |
 | 内存控制 | 日线按标的流式写入 SQLite，回测按代码逐只读取，避免全量载入内存 |
 | 落盘语义 | SQLite WAL 模式 + 每笔成交单事务；缓存与状态文件走 `core/atomic_io.py`（同目录临时文件 → `fsync` → `os.replace`） |
+| 资源准入 | `ops/guard.py` 提供 `check_resources()`，运行前核查磁盘剩余与 Linux `MemAvailable`，守住小容量 eMMC 与 1 GB 内存边界 |
 | 网络边界 | 默认路径完全离线；联网路径统一受超时预算约束 |
+
+可复现边缘基准（`python3 examples/bench_edge.py --days 250 --symbols 5`，5 标的 × 250 交易日 / 26 笔成交 / 对账一致）：
+
+| 指标 | ARM64 边缘真机（987 MB RAM / Python 3.10.7） |
+| --- | --- |
+| 进程峰值 RSS | 26.5 MB |
+| Python 堆峰值（`tracemalloc`） | 0.36 MB |
+| 多标的回测耗时 | 8.58 s |
+| 只读流水重放对账耗时 | 6.76 ms |
+| SQLite DB / WAL 体积 | 76.0 KB / 0.0 KB |
+| 熔断跳过单次判定耗时 | 12.96 us |
 
 ### 2. 多源行情容错与 Fail-Closed
 
