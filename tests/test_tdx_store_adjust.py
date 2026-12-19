@@ -75,6 +75,19 @@ class TestDayFile(unittest.TestCase):
         self.assertEqual(volume, 50_000_000)
         self.assertAlmostEqual(store.read_day_file(self.path, code="600000")[0].volume, huge)
 
+    def test_malformed_and_overflow_bars_are_sanitized(self) -> None:
+        bars = [
+            _bar("2026-03-09", 10.0, volume=100.0),
+            Bar("2026-03-10", -1.0, 2.0, -2.0, 1.5, 100.0, 100.0),           # 负价跳过
+            Bar("2026-03-11", 5e9, 5e9, 5e9, 5e9, 100.0, 100.0),             # 超 u32 价格跳过
+            Bar("2026-03-12", 10.0, 10.5, 9.5, 10.2, -50.0, float("nan")),   # 负量/NaN 额钳制为 0
+        ]
+        store.write_day_file(self.path, bars, dp=2)
+        got = store.read_day_file(self.path, code="600000")
+        self.assertEqual([b.date for b in got], ["2026-03-09", "2026-03-12"])
+        self.assertEqual(got[1].volume, 0.0)
+        self.assertEqual(got[1].amount, 0.0)
+
     def test_missing_and_truncated_files(self) -> None:
         self.assertEqual(store.read_day_file(self.path), [])
         self.assertEqual(store.read_tail_file(self.path), [])

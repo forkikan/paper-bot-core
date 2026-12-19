@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import struct
 import tempfile
@@ -176,7 +177,11 @@ def read_tail_file(path: Path | str, code: str | None = None, max_bars: int = 20
 
 
 def write_day_file(path: Path | str, bars: list[Bar], dp: int = 2) -> None:
-    """原子写入（先写临时文件再替换），避免同步中断留下半个文件。"""
+    """原子写入（先写临时文件再替换），避免同步中断留下半个文件。
+
+    自动跳过上游畸形记录（非有限值、负价或超出 uint32 上限的异常价/日期），
+    防止单条脏数据把整只标的的 `.day` 同步炸掉。
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     scale = 10**dp
@@ -184,25 +189,29 @@ def write_day_file(path: Path | str, bars: list[Bar], dp: int = 2) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             for bar in bars:
-                date = int(bar.date.replace("-", ""))
-                volume_shares = int(round(bar.volume * 100))
+                try:
+                    date = int(bar.date.replace("-", ""))
+                except (AttributeError, ValueError):
+                    continue
+                if date < 19900101 or date > UINT32_MAX:
+                    continue
+                if not all(math.isfinite(v) for v in (bar.open, bar.high, bar.low, bar.close, bar.volume)):
+                    continue
+                o = int(round(bar.open * scale))
+                h = int(round(bar.high * scale))
+                l = int(round(bar.low * scale))
+                c = int(round(bar.close * scale))
+                if min(o, h, l, c) < 0 or max(o, h, l, c) > UINT32_MAX:
+                    continue
+                vol_raw = max(0.0, float(bar.volume))
+                volume_shares = int(round(vol_raw * 100))
                 reserved = 0
                 if volume_shares > UINT32_MAX:
                     # 极少数巨量 ETF 的“股”会超过 u32：退化为手存储并打标记
-                    volume_shares = int(round(bar.volume))
+                    volume_shares = min(UINT32_MAX, int(round(vol_raw)))
                     reserved = 1
-                handle.write(
-                    DAY.pack(
-                        date,
-                        int(round(bar.open * scale)),
-                        int(round(bar.high * scale)),
-                        int(round(bar.low * scale)),
-                        int(round(bar.close * scale)),
-                        float(bar.amount),
-                        volume_shares,
-                        reserved,
-                    )
-                )
+                amt = float(bar.amount) if math.isfinite(bar.amount) else 0.0
+                handle.write(DAY.pack(date, o, h, l, c, amt, volume_shares, reserved))
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
